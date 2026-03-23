@@ -1,8 +1,8 @@
 use std::fs;
 use std::path::Path;
 
-use geo::{BoundingRect, Contains};
-use geo_types::{Coord, MultiPolygon, Point, Polygon, Rect};
+use geo::BoundingRect;
+use geo_types::{Coord, MultiPolygon, Polygon, Rect};
 use geojson::{Feature, GeoJson, Geometry, Value};
 
 use crate::error::{Result, ToporsError};
@@ -40,8 +40,20 @@ impl Boundary {
         self.polygons.0.len()
     }
 
-    pub fn contains_lon_lat(&self, lon: f64, lat: f64) -> bool {
-        self.polygons.contains(&Point::new(lon, lat))
+    pub fn polygons(&self) -> &MultiPolygon<f64> {
+        &self.polygons
+    }
+
+    pub(crate) fn from_polygons(polygons: MultiPolygon<f64>) -> Result<Self> {
+        if polygons.0.is_empty() {
+            return Err(ToporsError::NoPolygonGeometry);
+        }
+
+        let bbox = polygons
+            .bounding_rect()
+            .ok_or(ToporsError::MissingBoundingBox)?;
+
+        Ok(Self { polygons, bbox })
     }
 }
 

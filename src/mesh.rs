@@ -1,10 +1,15 @@
+use std::collections::BTreeMap;
+
+use geo::{BooleanOps, Coord, LineString, MultiPolygon, Polygon, TriangulateEarcut};
 use stl_io::{Normal, Triangle, Vertex};
 
+use crate::geojson_input::Boundary;
 use crate::raster::TerrainGrid;
 
 const EARTH_RADIUS_METERS: f64 = 6_378_137.0;
 
 pub fn build_terrain_mesh(
+    boundary: &Boundary,
     grid: &TerrainGrid,
     xy_scale: f64,
     z_exaggeration: f64,
@@ -31,10 +36,15 @@ pub fn build_terrain_mesh(
         }
     }
 
+    let projected_boundary = project_boundary(boundary, origin_lon, origin_lat, xy_scale);
+
     let mut triangles = Vec::new();
+    let mut boundary_edges = BTreeMap::new();
+    let mut cell_active = vec![false; (rows - 1) * (cols - 1)];
     for row in 0..rows - 1 {
         for col in 0..cols - 1 {
-            if !cell_valid[row * (cols - 1) + col] {
+            let cell_index = row * (cols - 1) + col;
+            if !cell_valid[cell_index] {
                 continue;
             }
 
@@ -75,36 +85,39 @@ pub fn build_terrain_mesh(
                 z_exaggeration,
             );
 
-            triangles.push(triangle(v00, v10, v11));
-            triangles.push(triangle(v00, v11, v01));
+            let cell_patch = CellPatch {
+                x0: v00[0] as f64,
+                x1: v01[0] as f64,
+                y0: v00[1] as f64,
+                y1: v10[1] as f64,
+                z00: v00[2],
+                z01: v01[2],
+                z10: v10[2],
+                z11: v11[2],
+            };
 
-            let b00 = base_vertex(v00, base_z);
-            let b01 = base_vertex(v01, base_z);
-            let b10 = base_vertex(v10, base_z);
-            let b11 = base_vertex(v11, base_z);
-            triangles.push(triangle(b00, b11, b10));
-            triangles.push(triangle(b00, b01, b11));
+            let clipped =
+                projected_cell_polygon(v00, v10, v11, v01).intersection(&projected_boundary);
+            if clipped.0.is_empty() {
+                continue;
+            }
 
-            if row == 0 || !cell_valid[(row - 1) * (cols - 1) + col] {
-                triangles.push(triangle(v00, b01, b00));
-                triangles.push(triangle(v00, v01, b01));
-            }
-            if row == rows - 2 || !cell_valid[(row + 1) * (cols - 1) + col] {
-                triangles.push(triangle(v10, b10, b11));
-                triangles.push(triangle(v10, b11, v11));
-            }
-            if col == 0 || !cell_valid[row * (cols - 1) + (col - 1)] {
-                triangles.push(triangle(v00, b00, b10));
-                triangles.push(triangle(v00, b10, v10));
-            }
-            if col == cols - 2 || !cell_valid[row * (cols - 1) + (col + 1)] {
-                triangles.push(triangle(v01, v11, b11));
-                triangles.push(triangle(v01, b11, b01));
+            cell_active[cell_index] = true;
+            for polygon in &clipped.0 {
+                append_clipped_cell(
+                    &mut triangles,
+                    &mut boundary_edges,
+                    polygon,
+                    &cell_patch,
+                    base_z as f32,
+                );
             }
         }
     }
 
-    let components = connected_components(&cell_valid, rows - 1, cols - 1);
+    append_boundary_walls(&mut triangles, &boundary_edges, base_z as f32);
+
+    let components = connected_components(&cell_active, rows - 1, cols - 1);
     if components.len() > 1 {
         let bridge_half_width = estimate_bridge_half_width(grid, origin_lon, origin_lat, xy_scale);
         let bridge_top_z = base_z as f32 + (base_thickness * 0.05).max(0.5) as f32;
@@ -139,6 +152,271 @@ pub fn build_terrain_mesh(
     }
 
     triangles
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CellPatch {
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+    z00: f32,
+    z01: f32,
+    z10: f32,
+    z11: f32,
+}
+
+impl CellPatch {
+    fn top_z_at(&self, x: f64, y: f64) -> f32 {
+        let tx = normalized_fraction(x, self.x0, self.x1) as f32;
+        let ty = normalized_fraction(self.y0 - y, 0.0, self.y0 - self.y1) as f32;
+        let top = self.z00 + (self.z01 - self.z00) * tx;
+        let bottom = self.z10 + (self.z11 - self.z10) * tx;
+        top + (bottom - top) * ty
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BoundaryEdgeRecord {
+    start: [f32; 3],
+    end: [f32; 3],
+    count: usize,
+}
+
+fn project_boundary(
+    boundary: &Boundary,
+    origin_lon: f64,
+    origin_lat: f64,
+    xy_scale: f64,
+) -> MultiPolygon<f64> {
+    MultiPolygon(
+        boundary
+            .polygons()
+            .0
+            .iter()
+            .map(|polygon| project_polygon(polygon, origin_lon, origin_lat, xy_scale))
+            .collect(),
+    )
+}
+
+fn project_polygon(
+    polygon: &Polygon<f64>,
+    origin_lon: f64,
+    origin_lat: f64,
+    xy_scale: f64,
+) -> Polygon<f64> {
+    Polygon::new(
+        project_line_string(polygon.exterior(), origin_lon, origin_lat, xy_scale),
+        polygon
+            .interiors()
+            .iter()
+            .map(|ring| project_line_string(ring, origin_lon, origin_lat, xy_scale))
+            .collect(),
+    )
+}
+
+fn project_line_string(
+    line: &LineString<f64>,
+    origin_lon: f64,
+    origin_lat: f64,
+    xy_scale: f64,
+) -> LineString<f64> {
+    LineString(
+        line.0
+            .iter()
+            .map(|coord| {
+                let projected = projected_xy(coord.x, coord.y, origin_lon, origin_lat, xy_scale);
+                Coord {
+                    x: projected[0] as f64,
+                    y: projected[1] as f64,
+                }
+            })
+            .collect(),
+    )
+}
+
+fn projected_cell_polygon(
+    v00: [f32; 3],
+    v10: [f32; 3],
+    v11: [f32; 3],
+    v01: [f32; 3],
+) -> Polygon<f64> {
+    Polygon::new(
+        LineString(vec![
+            Coord {
+                x: v00[0] as f64,
+                y: v00[1] as f64,
+            },
+            Coord {
+                x: v10[0] as f64,
+                y: v10[1] as f64,
+            },
+            Coord {
+                x: v11[0] as f64,
+                y: v11[1] as f64,
+            },
+            Coord {
+                x: v01[0] as f64,
+                y: v01[1] as f64,
+            },
+            Coord {
+                x: v00[0] as f64,
+                y: v00[1] as f64,
+            },
+        ]),
+        Vec::new(),
+    )
+}
+
+fn append_clipped_cell(
+    triangles: &mut Vec<Triangle>,
+    boundary_edges: &mut BTreeMap<((i64, i64), (i64, i64)), BoundaryEdgeRecord>,
+    polygon: &Polygon<f64>,
+    cell_patch: &CellPatch,
+    base_z: f32,
+) {
+    append_polygon_surface(triangles, polygon, cell_patch, true, base_z);
+    append_polygon_surface(triangles, polygon, cell_patch, false, base_z);
+    collect_polygon_edges(boundary_edges, polygon, cell_patch);
+}
+
+fn append_polygon_surface(
+    triangles: &mut Vec<Triangle>,
+    polygon: &Polygon<f64>,
+    cell_patch: &CellPatch,
+    face_up: bool,
+    base_z: f32,
+) {
+    for surface_triangle in polygon.earcut_triangles() {
+        let a = surface_vertex(surface_triangle.0, cell_patch, face_up, base_z);
+        let b = surface_vertex(surface_triangle.1, cell_patch, face_up, base_z);
+        let c = surface_vertex(surface_triangle.2, cell_patch, face_up, base_z);
+        triangles.push(oriented_triangle(a, b, c, face_up));
+    }
+}
+
+fn surface_vertex(
+    coord: Coord<f64>,
+    cell_patch: &CellPatch,
+    face_up: bool,
+    base_z: f32,
+) -> [f32; 3] {
+    [
+        coord.x as f32,
+        coord.y as f32,
+        if face_up {
+            cell_patch.top_z_at(coord.x, coord.y)
+        } else {
+            base_z
+        },
+    ]
+}
+
+fn collect_polygon_edges(
+    boundary_edges: &mut BTreeMap<((i64, i64), (i64, i64)), BoundaryEdgeRecord>,
+    polygon: &Polygon<f64>,
+    cell_patch: &CellPatch,
+) {
+    collect_ring_edges(boundary_edges, polygon.exterior(), cell_patch);
+    for interior in polygon.interiors() {
+        collect_ring_edges(boundary_edges, interior, cell_patch);
+    }
+}
+
+fn collect_ring_edges(
+    boundary_edges: &mut BTreeMap<((i64, i64), (i64, i64)), BoundaryEdgeRecord>,
+    ring: &LineString<f64>,
+    cell_patch: &CellPatch,
+) {
+    let points = ring_points(ring);
+    for window in points.windows(2) {
+        let start = window[0];
+        let end = window[1];
+        let key = canonical_edge_key(start, end);
+        let record = boundary_edges
+            .entry(key)
+            .or_insert_with(|| BoundaryEdgeRecord {
+                start: [
+                    start.x as f32,
+                    start.y as f32,
+                    cell_patch.top_z_at(start.x, start.y),
+                ],
+                end: [
+                    end.x as f32,
+                    end.y as f32,
+                    cell_patch.top_z_at(end.x, end.y),
+                ],
+                count: 0,
+            });
+        record.count += 1;
+    }
+}
+
+fn ring_points(ring: &LineString<f64>) -> Vec<Coord<f64>> {
+    let mut points = ring.0.clone();
+    if points.first() == points.last() {
+        points.pop();
+    }
+    if points.is_empty() {
+        return points;
+    }
+    points.push(points[0]);
+    points
+}
+
+fn canonical_edge_key(start: Coord<f64>, end: Coord<f64>) -> ((i64, i64), (i64, i64)) {
+    let start_key = quantized_xy(start.x, start.y);
+    let end_key = quantized_xy(end.x, end.y);
+    if start_key <= end_key {
+        (start_key, end_key)
+    } else {
+        (end_key, start_key)
+    }
+}
+
+fn quantized_xy(x: f64, y: f64) -> (i64, i64) {
+    (
+        (x * 1_000_000.0).round() as i64,
+        (y * 1_000_000.0).round() as i64,
+    )
+}
+
+fn append_boundary_walls(
+    triangles: &mut Vec<Triangle>,
+    boundary_edges: &BTreeMap<((i64, i64), (i64, i64)), BoundaryEdgeRecord>,
+    base_z: f32,
+) {
+    for edge in boundary_edges.values() {
+        if edge.count != 1 {
+            continue;
+        }
+
+        let top_start = edge.start;
+        let top_end = edge.end;
+        let bottom_start = [top_start[0], top_start[1], base_z];
+        let bottom_end = [top_end[0], top_end[1], base_z];
+
+        triangles.push(triangle(top_start, bottom_start, bottom_end));
+        triangles.push(triangle(top_start, bottom_end, top_end));
+    }
+}
+
+fn normalized_fraction(value: f64, start: f64, end: f64) -> f64 {
+    let span = end - start;
+    if span.abs() < f64::EPSILON {
+        0.0
+    } else {
+        ((value - start) / span).clamp(0.0, 1.0)
+    }
+}
+
+fn oriented_triangle(a: [f32; 3], b: [f32; 3], c: [f32; 3], face_up: bool) -> Triangle {
+    let normal = compute_normal(a, b, c);
+    if (normal[2] >= 0.0) == face_up {
+        triangle(a, b, c)
+    } else {
+        triangle(a, c, b)
+    }
 }
 
 fn connected_components(cell_valid: &[bool], rows: usize, cols: usize) -> Vec<Vec<(usize, usize)>> {
@@ -351,10 +629,6 @@ fn top_vertex(
     ]
 }
 
-fn base_vertex(top: [f32; 3], base_z: f64) -> [f32; 3] {
-    [top[0], top[1], base_z as f32]
-}
-
 fn triangle(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Triangle {
     Triangle {
         normal: Normal::new(compute_normal(a, b, c)),
@@ -385,12 +659,82 @@ fn compute_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use geo_types::{Coord, LineString, MultiPolygon, Polygon};
+    use stl_io::Triangle;
+
+    use crate::geojson_input::Boundary;
     use crate::raster::TerrainGrid;
 
     use super::build_terrain_mesh;
 
+    fn square_boundary(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Boundary {
+        Boundary::from_polygons(MultiPolygon(vec![Polygon::new(
+            LineString(vec![
+                Coord { x: min_x, y: min_y },
+                Coord { x: max_x, y: min_y },
+                Coord { x: max_x, y: max_y },
+                Coord { x: min_x, y: max_y },
+                Coord { x: min_x, y: min_y },
+            ]),
+            Vec::new(),
+        )]))
+        .unwrap()
+    }
+
+    fn triangle_boundary() -> Boundary {
+        Boundary::from_polygons(MultiPolygon(vec![Polygon::new(
+            LineString(vec![
+                Coord { x: 0.0, y: 0.0 },
+                Coord { x: 1.0, y: 0.0 },
+                Coord { x: 1.0, y: 1.0 },
+                Coord { x: 0.0, y: 0.0 },
+            ]),
+            Vec::new(),
+        )]))
+        .unwrap()
+    }
+
+    fn assert_watertight(triangles: &[Triangle]) {
+        let mut edge_counts = BTreeMap::new();
+
+        for triangle in triangles {
+            let vertices = &triangle.vertices;
+            for edge in [(0, 1), (1, 2), (2, 0)] {
+                let start = quantized_vertex(vertices[edge.0].0);
+                let end = quantized_vertex(vertices[edge.1].0);
+                let key = if start <= end {
+                    (start, end)
+                } else {
+                    (end, start)
+                };
+                *edge_counts.entry(key).or_insert(0usize) += 1;
+            }
+        }
+
+        let unmatched = edge_counts
+            .into_iter()
+            .filter(|(_, count)| *count != 2)
+            .collect::<Vec<_>>();
+
+        assert!(
+            unmatched.is_empty(),
+            "mesh is not watertight; unmatched edges: {unmatched:?}"
+        );
+    }
+
+    fn quantized_vertex(vertex: [f32; 3]) -> (i64, i64, i64) {
+        (
+            (vertex[0] as f64 * 1_000_000.0).round() as i64,
+            (vertex[1] as f64 * 1_000_000.0).round() as i64,
+            (vertex[2] as f64 * 1_000_000.0).round() as i64,
+        )
+    }
+
     #[test]
     fn builds_closed_prism_for_single_cell() {
+        let boundary = square_boundary(0.0, 0.0, 1.0, 1.0);
         let grid = TerrainGrid {
             longitudes: vec![0.0, 1.0],
             latitudes: vec![1.0, 0.0],
@@ -400,12 +744,14 @@ mod tests {
             max_elevation: 10.0,
         };
 
-        let triangles = build_terrain_mesh(&grid, 1.0, 1.0, 2.0);
+        let triangles = build_terrain_mesh(&boundary, &grid, 1.0, 1.0, 2.0);
         assert_eq!(triangles.len(), 12);
+        assert_watertight(&triangles);
     }
 
     #[test]
     fn bridges_disconnected_components_into_one_mesh() {
+        let boundary = square_boundary(0.0, 0.0, 4.0, 2.0);
         let grid = TerrainGrid {
             longitudes: vec![0.0, 1.0, 2.0, 3.0, 4.0],
             latitudes: vec![2.0, 1.0, 0.0],
@@ -431,7 +777,25 @@ mod tests {
             max_elevation: 20.0,
         };
 
-        let triangles = build_terrain_mesh(&grid, 1.0, 1.0, 2.0);
+        let triangles = build_terrain_mesh(&boundary, &grid, 1.0, 1.0, 2.0);
         assert_eq!(triangles.len(), 36);
+        assert_watertight(&triangles);
+    }
+
+    #[test]
+    fn clips_single_cell_to_boundary_shape() {
+        let boundary = triangle_boundary();
+        let grid = TerrainGrid {
+            longitudes: vec![0.0, 1.0],
+            latitudes: vec![1.0, 0.0],
+            elevations: vec![Some(10.0), Some(10.0), Some(10.0), Some(10.0)],
+            contributing_tile_count: 1,
+            min_elevation: 10.0,
+            max_elevation: 10.0,
+        };
+
+        let triangles = build_terrain_mesh(&boundary, &grid, 1.0, 1.0, 2.0);
+        assert_eq!(triangles.len(), 8);
+        assert_watertight(&triangles);
     }
 }

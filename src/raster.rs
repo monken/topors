@@ -94,10 +94,6 @@ pub fn build_terrain_grid(
                 if !contains_coordinate(&boundary.bbox, lon, lat) {
                     continue;
                 }
-                if !boundary.contains_lon_lat(lon, lat) {
-                    continue;
-                }
-
                 let lon_key = quantize_coordinate(lon);
                 let lat_key = quantize_coordinate(lat);
                 longitudes.entry(lon_key).or_insert(lon);

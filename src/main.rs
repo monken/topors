@@ -156,6 +156,7 @@ fn continue_after_inventory(
     );
 
     let triangles = build_terrain_mesh(
+        &boundary,
         &terrain,
         config.xy_scale,
         config.z_exaggeration,

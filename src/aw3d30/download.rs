@@ -180,8 +180,6 @@ fn persist_downloaded_tile(
     let tile_dir = cache_dir.join(tile_id.to_string());
     fs::create_dir_all(&tile_dir)?;
 
-    let archive_path = tile_dir.join(format!("{}.zip", tile_id));
-    fs::write(&archive_path, &bytes)?;
     extract_zip(&bytes, &tile_dir, &tile_id)?;
 
     let locator = TileLocator::new(cache_dir, None);
@@ -200,6 +198,8 @@ fn extract_zip(bytes: &[u8], target_dir: &Path, tile_id: &Aw3d30TileId) -> Resul
     let mut archive = zip::ZipArchive::new(cursor)?;
     let tile_prefix_name = tile_id.to_string();
     let tile_prefix = Path::new(&tile_prefix_name);
+    let candidates = file_name_candidates(tile_id);
+    let mut extracted_dsm = false;
 
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
@@ -211,12 +211,14 @@ fn extract_zip(bytes: &[u8], target_dir: &Path, tile_id: &Aw3d30TileId) -> Resul
             .ok()
             .filter(|stripped| !stripped.as_os_str().is_empty())
             .unwrap_or(path.as_path());
-        let out_path = target_dir.join(relative_path);
-
-        if entry.is_dir() {
-            fs::create_dir_all(&out_path)?;
+        let Some(file_name) = relative_path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !candidates.iter().any(|candidate| candidate == file_name) {
             continue;
         }
+
+        let out_path = target_dir.join(relative_path);
 
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)?;
@@ -224,9 +226,17 @@ fn extract_zip(bytes: &[u8], target_dir: &Path, tile_id: &Aw3d30TileId) -> Resul
 
         let mut output = fs::File::create(&out_path)?;
         std::io::copy(&mut entry, &mut output)?;
+        extracted_dsm = true;
+        break;
     }
 
-    Ok(())
+    if extracted_dsm {
+        Ok(())
+    } else {
+        Err(ToporsError::MissingExtractedTile {
+            tile: tile_id.to_string(),
+        })
+    }
 }
 
 fn tile_url(base_url: &str, release: &str, tile_id: &Aw3d30TileId) -> String {
@@ -351,11 +361,18 @@ fn group_directory(tile_id: &Aw3d30TileId) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::Cursor;
+    use std::io::Write;
     use std::path::PathBuf;
 
     use tempfile::tempdir;
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
 
-    use super::{TileDownloader, TileLocator, group_directory, tile_url};
+    use super::{
+        TileDownloader, TileLocator, extract_zip, group_directory, persist_downloaded_tile,
+        tile_url,
+    };
     use crate::aw3d30::tiles::Aw3d30TileId;
 
     #[test]
@@ -424,5 +441,58 @@ mod tests {
         );
 
         assert!(url.ends_with("/release_v2404/N040E035/N044E037.zip"));
+    }
+
+    #[test]
+    fn extracts_only_dsm_file_from_archive() {
+        let dir = tempdir().unwrap();
+        let tile_id = Aw3d30TileId {
+            south_west_lat: 25,
+            south_west_lon: 44,
+        };
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default();
+
+        writer
+            .start_file("N025E044/ALPSMLC30_N025E044_DSM.tif", options)
+            .unwrap();
+        writer.write_all(b"dsm").unwrap();
+        writer
+            .start_file("N025E044/ALPSMLC30_N025E044_MSK.tif", options)
+            .unwrap();
+        writer.write_all(b"mask").unwrap();
+        writer.start_file("N025E044/README.txt", options).unwrap();
+        writer.write_all(b"notes").unwrap();
+
+        let bytes = writer.finish().unwrap().into_inner();
+        extract_zip(&bytes, dir.path(), &tile_id).unwrap();
+
+        assert!(dir.path().join("ALPSMLC30_N025E044_DSM.tif").is_file());
+        assert!(!dir.path().join("ALPSMLC30_N025E044_MSK.tif").exists());
+        assert!(!dir.path().join("README.txt").exists());
+    }
+
+    #[test]
+    fn persists_only_extracted_dsm_file() {
+        let dir = tempdir().unwrap();
+        let tile_id = Aw3d30TileId {
+            south_west_lat: 25,
+            south_west_lon: 44,
+        };
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default();
+
+        writer
+            .start_file("N025E044/ALPSMLC30_N025E044_DSM.tif", options)
+            .unwrap();
+        writer.write_all(b"dsm").unwrap();
+
+        let bytes = writer.finish().unwrap().into_inner();
+        let resolved = persist_downloaded_tile(dir.path().to_path_buf(), tile_id.clone(), bytes).unwrap();
+        let tile_dir = dir.path().join(tile_id.to_string());
+
+        assert_eq!(resolved.path, tile_dir.join("ALPSMLC30_N025E044_DSM.tif"));
+        assert!(resolved.path.is_file());
+        assert!(!tile_dir.join(format!("{}.zip", tile_id)).exists());
     }
 }

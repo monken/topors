@@ -463,9 +463,13 @@ fn collect_ring_edges(
     cell_patch: &CellPatch,
 ) {
     let points = ring_points(ring);
-    for window in points.windows(2) {
-        let start = window[0];
-        let end = window[1];
+    if points.len() < 2 {
+        return;
+    }
+
+    for edge in points.windows(2) {
+        let start = edge[0];
+        let end = edge[1];
         let key = canonical_edge_key(start, end);
         let record = boundary_edges
             .entry(key)
@@ -487,15 +491,15 @@ fn collect_ring_edges(
 }
 
 fn ring_points(ring: &LineString<f64>) -> Vec<Coord<f64>> {
-    let mut points = ring.0.clone();
-    if points.first() == points.last() {
-        points.pop();
+    if ring.0.len() >= 2 && ring.0.first() == ring.0.last() {
+        ring.0.clone()
+    } else {
+        let mut points = ring.0.clone();
+        if let Some(first) = points.first().copied() {
+            points.push(first);
+        }
+        points
     }
-    if points.is_empty() {
-        return points;
-    }
-    points.push(points[0]);
-    points
 }
 
 fn canonical_edge_key(start: Coord<f64>, end: Coord<f64>) -> ((i64, i64), (i64, i64)) {

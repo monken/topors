@@ -11,6 +11,13 @@ use crate::raster::TerrainGrid;
 
 const EARTH_RADIUS_METERS: f64 = 6_378_137.0;
 
+pub fn local_projected_point(lon: f64, lat: f64, origin_lon: f64, origin_lat: f64) -> [f64; 2] {
+    let x = (lon - origin_lon).to_radians() * EARTH_RADIUS_METERS * origin_lat.to_radians().cos();
+    let y = (lat - origin_lat).to_radians() * EARTH_RADIUS_METERS;
+
+    [x, y]
+}
+
 pub fn build_terrain_mesh(
     boundary: &Boundary,
     grid: &TerrainGrid,
@@ -26,8 +33,10 @@ pub fn build_terrain_mesh(
 
     let origin_lon = (grid.longitude(0) + grid.longitude(cols - 1)) / 2.0;
     let origin_lat = (grid.latitude(0) + grid.latitude(rows - 1)) / 2.0;
-    let min_z = grid.summary().min_elevation * z_exaggeration;
-    let base_z = min_z - base_thickness;
+    let z_scale = xy_scale * z_exaggeration;
+    let scaled_base_thickness = base_thickness * xy_scale;
+    let min_z = grid.summary().min_elevation * z_scale;
+    let base_z = min_z - scaled_base_thickness;
 
     let mut cell_valid = vec![false; (rows - 1) * (cols - 1)];
     for row in 0..rows - 1 {
@@ -55,15 +64,7 @@ pub fn build_terrain_mesh(
                 continue;
             }
 
-            let v00 = top_vertex(
-                grid,
-                row,
-                col,
-                origin_lon,
-                origin_lat,
-                xy_scale,
-                z_exaggeration,
-            );
+            let v00 = top_vertex(grid, row, col, origin_lon, origin_lat, xy_scale, z_scale);
             let v01 = top_vertex(
                 grid,
                 row,
@@ -71,7 +72,7 @@ pub fn build_terrain_mesh(
                 origin_lon,
                 origin_lat,
                 xy_scale,
-                z_exaggeration,
+                z_scale,
             );
             let v10 = top_vertex(
                 grid,
@@ -80,7 +81,7 @@ pub fn build_terrain_mesh(
                 origin_lon,
                 origin_lat,
                 xy_scale,
-                z_exaggeration,
+                z_scale,
             );
             let v11 = top_vertex(
                 grid,
@@ -89,7 +90,7 @@ pub fn build_terrain_mesh(
                 origin_lon,
                 origin_lat,
                 xy_scale,
-                z_exaggeration,
+                z_scale,
             );
 
             let cell_patch = CellPatch {
@@ -142,7 +143,7 @@ pub fn build_terrain_mesh(
     let components = connected_components(&cell_active, rows - 1, cols - 1);
     if components.len() > 1 {
         let bridge_half_width = estimate_bridge_half_width(grid, origin_lon, origin_lat, xy_scale);
-        let bridge_top_z = base_z as f32 + (base_thickness * 0.05).max(0.5) as f32;
+        let bridge_top_z = base_z as f32 + (scaled_base_thickness * 0.05).max(0.5) as f32;
 
         for window in components.windows(2) {
             let start = cell_center(
@@ -686,8 +687,7 @@ fn cell_center(
 }
 
 fn projected_xy(lon: f64, lat: f64, origin_lon: f64, origin_lat: f64, xy_scale: f64) -> [f32; 2] {
-    let x = (lon - origin_lon).to_radians() * EARTH_RADIUS_METERS * origin_lat.to_radians().cos();
-    let y = (lat - origin_lat).to_radians() * EARTH_RADIUS_METERS;
+    let [x, y] = local_projected_point(lon, lat, origin_lon, origin_lat);
 
     [(x * xy_scale) as f32, (y * xy_scale) as f32]
 }
@@ -751,19 +751,18 @@ fn top_vertex(
     origin_lon: f64,
     origin_lat: f64,
     xy_scale: f64,
-    z_exaggeration: f64,
+    z_scale: f64,
 ) -> [f32; 3] {
     let lon = grid.longitude(col);
     let lat = grid.latitude(row);
     let elevation = grid.elevation(row, col).unwrap_or_default();
 
-    let x = (lon - origin_lon).to_radians() * EARTH_RADIUS_METERS * origin_lat.to_radians().cos();
-    let y = (lat - origin_lat).to_radians() * EARTH_RADIUS_METERS;
+    let [x, y] = local_projected_point(lon, lat, origin_lon, origin_lat);
 
     [
         (x * xy_scale) as f32,
         (y * xy_scale) as f32,
-        (elevation * z_exaggeration) as f32,
+        (elevation * z_scale) as f32,
     ]
 }
 

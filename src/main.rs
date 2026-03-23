@@ -8,8 +8,8 @@ use topors::cli;
 use topors::cli::Args;
 use topors::error::{Result, ToporsError};
 use topors::geojson_input::Boundary;
-use topors::mesh::build_terrain_mesh;
-use topors::raster::build_terrain_grid;
+use topors::mesh::{build_terrain_mesh, local_projected_point};
+use topors::raster::{build_terrain_grid, estimate_sampling_plan};
 use topors::stl::write_binary_stl;
 
 fn main() -> ExitCode {
@@ -33,11 +33,11 @@ fn run() -> Result<()> {
 
     println!("Output path: {}", config.output_path.display());
     println!(
-        "Mesh settings: xy-scale={} z-exaggeration={} base-thickness={} sample-stride={} format={}",
-        config.xy_scale,
+        "Mesh settings: resolution={}mm max-extent={}mm z-exaggeration={} base-thickness={}mm format={}",
+        config.resolution,
+        config.max_extent,
         config.z_exaggeration,
         config.base_thickness,
-        config.sample_stride,
         if config.ascii_stl { "ascii" } else { "binary" }
     );
 
@@ -139,7 +139,17 @@ fn continue_after_inventory(
         return Err(ToporsError::AsciiStlNotSupported);
     }
 
-    let terrain = build_terrain_grid(&boundary, &inventory.found, config.sample_stride)?;
+    let boundary_longest_side_meters = boundary_longest_side_meters(&boundary);
+    let target_step_meters = config.resolution * boundary_longest_side_meters / config.max_extent;
+    let sampling_plan = estimate_sampling_plan(&boundary, &inventory.found, target_step_meters)?;
+    println!(
+        "Derived terrain sampling: stride={} native-step={:.2}m target-step={:.2}m",
+        sampling_plan.sample_stride,
+        sampling_plan.native_step_meters,
+        sampling_plan.target_step_meters,
+    );
+
+    let terrain = build_terrain_grid(&boundary, &inventory.found, sampling_plan.sample_stride)?;
     let terrain_summary = terrain.summary();
     println!(
         "Terrain sample summary: {} valid point(s) across {} tile(s), elevation range {:.2}m..{:.2}m",
@@ -149,10 +159,25 @@ fn continue_after_inventory(
         terrain_summary.max_elevation
     );
 
+    let mesh_scale = derive_mesh_scale(
+        boundary_longest_side_meters,
+        &terrain,
+        config.resolution,
+        config.max_extent,
+    )?;
+    println!(
+        "Derived STL sizing: longest-side={:.2}mm sample-step={:.3}mm xy-scale={:.6}mm/m z-scale={:.6}mm/m base-thickness={:.3}mm",
+        mesh_scale.longest_side_meters * mesh_scale.xy_scale,
+        mesh_scale.sample_step_meters * mesh_scale.xy_scale,
+        mesh_scale.xy_scale,
+        mesh_scale.xy_scale * config.z_exaggeration,
+        config.base_thickness * mesh_scale.xy_scale,
+    );
+
     let triangles = build_terrain_mesh(
         &boundary,
         &terrain,
-        config.xy_scale,
+        mesh_scale.xy_scale,
         config.z_exaggeration,
         config.base_thickness,
     );
@@ -164,4 +189,88 @@ fn continue_after_inventory(
     );
 
     Ok(())
+}
+
+struct MeshScale {
+    xy_scale: f64,
+    sample_step_meters: f64,
+    longest_side_meters: f64,
+}
+
+fn derive_mesh_scale(
+    boundary_longest_side_meters: f64,
+    terrain: &topors::raster::TerrainGrid,
+    resolution_mm: f64,
+    max_extent_mm: f64,
+) -> Result<MeshScale> {
+    let sample_step_meters = terrain_sample_step_meters(terrain);
+    let longest_side_meters = boundary_longest_side_meters.max(sample_step_meters);
+    let resolution_scale = resolution_mm / sample_step_meters;
+    let extent_scale = max_extent_mm / longest_side_meters;
+
+    Ok(MeshScale {
+        xy_scale: resolution_scale.min(extent_scale),
+        sample_step_meters,
+        longest_side_meters,
+    })
+}
+
+fn terrain_sample_step_meters(terrain: &topors::raster::TerrainGrid) -> f64 {
+    let origin_lon = (terrain.longitude(0) + terrain.longitude(terrain.cols() - 1)) / 2.0;
+    let origin_lat = (terrain.latitude(0) + terrain.latitude(terrain.rows() - 1)) / 2.0;
+    let mut steps = Vec::new();
+
+    for col in 1..terrain.cols() {
+        let prev = local_projected_point(
+            terrain.longitude(col - 1),
+            origin_lat,
+            origin_lon,
+            origin_lat,
+        );
+        let next =
+            local_projected_point(terrain.longitude(col), origin_lat, origin_lon, origin_lat);
+        let delta = (next[0] - prev[0]).abs();
+        if delta > 0.0 {
+            steps.push(delta);
+        }
+    }
+
+    for row in 1..terrain.rows() {
+        let prev = local_projected_point(
+            origin_lon,
+            terrain.latitude(row - 1),
+            origin_lon,
+            origin_lat,
+        );
+        let next = local_projected_point(origin_lon, terrain.latitude(row), origin_lon, origin_lat);
+        let delta = (next[1] - prev[1]).abs();
+        if delta > 0.0 {
+            steps.push(delta);
+        }
+    }
+
+    steps.into_iter().fold(f64::INFINITY, f64::min)
+}
+
+fn boundary_longest_side_meters(boundary: &Boundary) -> f64 {
+    let origin_lon = (boundary.bbox.min().x + boundary.bbox.max().x) * 0.5;
+    let origin_lat = (boundary.bbox.min().y + boundary.bbox.max().y) * 0.5;
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+
+    for polygon in &boundary.polygons().0 {
+        for ring in std::iter::once(polygon.exterior()).chain(polygon.interiors().iter()) {
+            for coord in &ring.0 {
+                let projected = local_projected_point(coord.x, coord.y, origin_lon, origin_lat);
+                min_x = min_x.min(projected[0]);
+                min_y = min_y.min(projected[1]);
+                max_x = max_x.max(projected[0]);
+                max_y = max_y.max(projected[1]);
+            }
+        }
+    }
+
+    (max_x - min_x).max(max_y - min_y)
 }

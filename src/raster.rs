@@ -7,6 +7,8 @@ use crate::aw3d30::download::ResolvedTile;
 use crate::error::{Result, ToporsError};
 use crate::geojson_input::Boundary;
 
+const EARTH_RADIUS_METERS: f64 = 6_378_137.0;
+
 #[derive(Debug, Clone)]
 pub struct TerrainGrid {
     pub(crate) longitudes: Vec<f64>,
@@ -23,6 +25,27 @@ pub struct TerrainSampleSummary {
     pub sample_count: usize,
     pub min_elevation: f64,
     pub max_elevation: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SamplingPlan {
+    pub sample_stride: usize,
+    pub native_step_meters: f64,
+    pub target_step_meters: f64,
+}
+
+pub fn estimate_sampling_plan(
+    boundary: &Boundary,
+    resolved_tiles: &[ResolvedTile],
+    target_step_meters: f64,
+) -> Result<SamplingPlan> {
+    let native_step_meters = estimate_native_step_meters(boundary, resolved_tiles)?;
+
+    Ok(SamplingPlan {
+        sample_stride: derive_sample_stride(native_step_meters, target_step_meters),
+        native_step_meters,
+        target_step_meters,
+    })
 }
 
 pub fn build_terrain_grid(
@@ -151,6 +174,74 @@ pub fn build_terrain_grid(
     })
 }
 
+fn estimate_native_step_meters(
+    boundary: &Boundary,
+    resolved_tiles: &[ResolvedTile],
+) -> Result<f64> {
+    let origin_lon = (boundary.bbox.min().x + boundary.bbox.max().x) * 0.5;
+    let origin_lat = (boundary.bbox.min().y + boundary.bbox.max().y) * 0.5;
+    let mut native_step_meters = f64::INFINITY;
+
+    for resolved_tile in resolved_tiles {
+        let file = GeoTiffFile::open(&resolved_tile.path)?;
+        let geo_bounds = file
+            .geo_bounds()
+            .ok_or_else(|| ToporsError::MissingGeoTransform {
+                tile: resolved_tile.id.to_string(),
+            })?;
+        let tile_bounds = Rect::new(
+            Coord {
+                x: geo_bounds[0],
+                y: geo_bounds[1],
+            },
+            Coord {
+                x: geo_bounds[2],
+                y: geo_bounds[3],
+            },
+        );
+
+        if !rectangles_intersect(&boundary.bbox, &tile_bounds) {
+            continue;
+        }
+
+        let top_left =
+            file.pixel_to_geo(0.5, 0.5)
+                .ok_or_else(|| ToporsError::MissingGeoTransform {
+                    tile: resolved_tile.id.to_string(),
+                })?;
+
+        if file.width() > 1 {
+            let right =
+                file.pixel_to_geo(1.5, 0.5)
+                    .ok_or_else(|| ToporsError::MissingGeoTransform {
+                        tile: resolved_tile.id.to_string(),
+                    })?;
+            let delta = projected_distance(top_left, right, origin_lon, origin_lat);
+            if delta > 0.0 {
+                native_step_meters = native_step_meters.min(delta);
+            }
+        }
+
+        if file.height() > 1 {
+            let bottom =
+                file.pixel_to_geo(0.5, 1.5)
+                    .ok_or_else(|| ToporsError::MissingGeoTransform {
+                        tile: resolved_tile.id.to_string(),
+                    })?;
+            let delta = projected_distance(top_left, bottom, origin_lon, origin_lat);
+            if delta > 0.0 {
+                native_step_meters = native_step_meters.min(delta);
+            }
+        }
+    }
+
+    Ok(if native_step_meters.is_finite() {
+        native_step_meters
+    } else {
+        1.0
+    })
+}
+
 impl TerrainGrid {
     pub fn from_parts(
         longitudes: Vec<f64>,
@@ -224,11 +315,41 @@ fn rectangles_intersect(left: &Rect<f64>, right: &Rect<f64>) -> bool {
         && left.max().y >= right.min().y
 }
 
+fn derive_sample_stride(native_step_meters: f64, target_step_meters: f64) -> usize {
+    if !native_step_meters.is_finite() || native_step_meters <= 0.0 {
+        return 1;
+    }
+
+    if !target_step_meters.is_finite() || target_step_meters <= native_step_meters {
+        return 1;
+    }
+
+    (target_step_meters / native_step_meters).ceil().max(1.0) as usize
+}
+
+fn local_projected_point(lon: f64, lat: f64, origin_lon: f64, origin_lat: f64) -> [f64; 2] {
+    let x = (lon - origin_lon).to_radians() * EARTH_RADIUS_METERS * origin_lat.to_radians().cos();
+    let y = (lat - origin_lat).to_radians() * EARTH_RADIUS_METERS;
+
+    [x, y]
+}
+
+fn projected_distance(start: (f64, f64), end: (f64, f64), origin_lon: f64, origin_lat: f64) -> f64 {
+    let start = local_projected_point(start.0, start.1, origin_lon, origin_lat);
+    let end = local_projected_point(end.0, end.1, origin_lon, origin_lat);
+    let dx = end[0] - start[0];
+    let dy = end[1] - start[1];
+    (dx * dx + dy * dy).sqrt()
+}
+
 #[cfg(test)]
 mod tests {
     use geo_types::{Coord, Rect};
 
-    use super::{TerrainGrid, contains_coordinate, rectangles_intersect, sampled_indices};
+    use super::{
+        TerrainGrid, contains_coordinate, derive_sample_stride, rectangles_intersect,
+        sampled_indices,
+    };
 
     #[test]
     fn detects_intersecting_rectangles() {
@@ -269,5 +390,13 @@ mod tests {
         assert_eq!(sampled_indices(5, 2), vec![0, 2, 4]);
         assert_eq!(sampled_indices(6, 4), vec![0, 4, 5]);
         assert_eq!(sampled_indices(1, 1), vec![0]);
+    }
+
+    #[test]
+    fn derives_sampling_stride_from_target_step() {
+        assert_eq!(derive_sample_stride(30.0, 10.0), 1);
+        assert_eq!(derive_sample_stride(30.0, 30.0), 1);
+        assert_eq!(derive_sample_stride(30.0, 45.0), 2);
+        assert_eq!(derive_sample_stride(30.0, 90.0), 3);
     }
 }

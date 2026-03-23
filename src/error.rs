@@ -25,9 +25,6 @@ pub enum ToporsError {
     #[error("the GeoJSON boundary does not have a valid bounding box")]
     MissingBoundingBox,
 
-    #[error("invalid sampling stride {stride}; expected a positive integer")]
-    InvalidSampleStride { stride: usize },
-
     #[error("{name} must be greater than 0")]
     InvalidScaleValue { name: &'static str },
 

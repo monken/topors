@@ -39,7 +39,18 @@ Search for local tiles first, then fail with a staged error if download is still
 cargo run -- boundary.geojson terrain.stl --tile-dir /data/aw3d30
 ```
 
+Control physical STL sizing in millimeters with `--resolution` and `--max-extent`:
+
+```bash
+cargo run -- boundary.geojson terrain.stl --resolution 0.2 --max-extent 120 --z-exaggeration 1.5
+```
+
 If all required tiles are available locally and you do not use `--plan-only`, the CLI now opens the GeoTIFFs, prints a terrain sample summary, and writes a binary STL.
+
+- `--resolution` sets the output spacing in mm between sampled terrain points in the STL.
+- `--max-extent` caps the longest XY side of the generated mesh in mm.
+- `--z-exaggeration` multiplies the derived XY scale for the vertical axis.
+- terrain sampling stride is derived automatically from `--resolution` and `--max-extent`.
 
 ASCII STL output is not implemented yet even if `--ascii-stl` is passed.
 

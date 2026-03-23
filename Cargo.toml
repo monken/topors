@@ -1,0 +1,21 @@
+[package]
+name = "topors"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+clap = { version = "4.5.39", features = ["derive", "env"] }
+dirs = "6.0.0"
+dotenvy = "0.15.7"
+geo = "0.31.0"
+geo-types = "0.7.17"
+geotiff-reader = "0.2.2"
+geojson = { version = "0.24.2", features = ["geo-types"] }
+reqwest = { version = "0.12.22", default-features = false, features = ["blocking", "rustls-tls"] }
+stl_io = "0.11.0"
+thiserror = "2.0.12"
+tokio = { version = "1.47.1", features = ["rt-multi-thread", "sync"] }
+zip = { version = "2.2.0", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3.20.0"

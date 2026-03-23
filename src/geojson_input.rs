@@ -44,7 +44,7 @@ impl Boundary {
         &self.polygons
     }
 
-    pub(crate) fn from_polygons(polygons: MultiPolygon<f64>) -> Result<Self> {
+    pub fn from_polygons(polygons: MultiPolygon<f64>) -> Result<Self> {
         if polygons.0.is_empty() {
             return Err(ToporsError::NoPolygonGeometry);
         }

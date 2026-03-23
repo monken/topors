@@ -1,22 +1,16 @@
-mod aw3d30;
-mod cli;
-mod error;
-mod geojson_input;
-mod mesh;
-mod raster;
-mod stl;
-
 use std::process::ExitCode;
 
-use aw3d30::download::{Credentials, TileDownloader, TileLocator};
-use aw3d30::tiles::{covering_tiles, lookup_published_tiles};
 use clap::Parser;
-use cli::Args;
-use error::{Result, ToporsError};
-use geojson_input::Boundary;
-use mesh::build_terrain_mesh;
-use raster::build_terrain_grid;
-use stl::write_binary_stl;
+use topors::aw3d30;
+use topors::aw3d30::download::{Credentials, TileDownloader, TileLocator};
+use topors::aw3d30::tiles::{covering_tiles, lookup_published_tiles};
+use topors::cli;
+use topors::cli::Args;
+use topors::error::{Result, ToporsError};
+use topors::geojson_input::Boundary;
+use topors::mesh::build_terrain_mesh;
+use topors::raster::build_terrain_grid;
+use topors::stl::write_binary_stl;
 
 fn main() -> ExitCode {
     if let Err(error) = run() {

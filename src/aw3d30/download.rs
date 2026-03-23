@@ -488,7 +488,8 @@ mod tests {
         writer.write_all(b"dsm").unwrap();
 
         let bytes = writer.finish().unwrap().into_inner();
-        let resolved = persist_downloaded_tile(dir.path().to_path_buf(), tile_id.clone(), bytes).unwrap();
+        let resolved =
+            persist_downloaded_tile(dir.path().to_path_buf(), tile_id.clone(), bytes).unwrap();
         let tile_dir = dir.path().join(tile_id.to_string());
 
         assert_eq!(resolved.path, tile_dir.join("ALPSMLC30_N025E044_DSM.tif"));

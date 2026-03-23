@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 
-use geo::{BooleanOps, Coord, LineString, MultiPolygon, Polygon, TriangulateEarcut};
+use geo::{
+    BooleanOps, BoundingRect, Contains, Coord, LineString, MultiPolygon, Point, Polygon, Rect,
+    TriangulateEarcut,
+};
 use stl_io::{Normal, Triangle, Vertex};
 
 use crate::geojson_input::Boundary;
@@ -37,6 +40,10 @@ pub fn build_terrain_mesh(
     }
 
     let projected_boundary = project_boundary(boundary, origin_lon, origin_lat, xy_scale);
+    let boundary_bbox = projected_boundary
+        .bounding_rect()
+        .expect("projected boundary should have a bounding box");
+    let boundary_segments = collect_boundary_segments(&projected_boundary);
 
     let mut triangles = Vec::new();
     let mut boundary_edges = BTreeMap::new();
@@ -95,6 +102,21 @@ pub fn build_terrain_mesh(
                 z10: v10[2],
                 z11: v11[2],
             };
+
+            match classify_cell(
+                &projected_boundary,
+                &boundary_bbox,
+                &boundary_segments,
+                &cell_patch,
+            ) {
+                CellClassification::Outside => continue,
+                CellClassification::Inside => {
+                    cell_active[cell_index] = true;
+                    append_full_cell(&mut triangles, v00, v01, v10, v11, base_z as f32);
+                    continue;
+                }
+                CellClassification::BoundaryFringe => {}
+            }
 
             let clipped =
                 projected_cell_polygon(v00, v10, v11, v01).intersection(&projected_boundary);
@@ -167,6 +189,19 @@ struct CellPatch {
 }
 
 impl CellPatch {
+    fn bounds(&self) -> Rect<f64> {
+        Rect::new(
+            Coord {
+                x: self.x0.min(self.x1),
+                y: self.y0.min(self.y1),
+            },
+            Coord {
+                x: self.x0.max(self.x1),
+                y: self.y0.max(self.y1),
+            },
+        )
+    }
+
     fn top_z_at(&self, x: f64, y: f64) -> f32 {
         let tx = normalized_fraction(x, self.x0, self.x1) as f32;
         let ty = normalized_fraction(self.y0 - y, 0.0, self.y0 - self.y1) as f32;
@@ -181,6 +216,18 @@ struct BoundaryEdgeRecord {
     start: [f32; 3],
     end: [f32; 3],
     count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CellClassification {
+    Outside,
+    Inside,
+    BoundaryFringe,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BoundarySegment {
+    bounds: Rect<f64>,
 }
 
 fn project_boundary(
@@ -278,6 +325,93 @@ fn append_clipped_cell(
     append_polygon_surface(triangles, polygon, cell_patch, true, base_z);
     append_polygon_surface(triangles, polygon, cell_patch, false, base_z);
     collect_polygon_edges(boundary_edges, polygon, cell_patch);
+}
+
+fn append_full_cell(
+    triangles: &mut Vec<Triangle>,
+    v00: [f32; 3],
+    v01: [f32; 3],
+    v10: [f32; 3],
+    v11: [f32; 3],
+    base_z: f32,
+) {
+    triangles.push(triangle(v00, v10, v11));
+    triangles.push(triangle(v00, v11, v01));
+
+    let b00 = [v00[0], v00[1], base_z];
+    let b01 = [v01[0], v01[1], base_z];
+    let b10 = [v10[0], v10[1], base_z];
+    let b11 = [v11[0], v11[1], base_z];
+    triangles.push(triangle(b00, b11, b10));
+    triangles.push(triangle(b00, b01, b11));
+}
+
+fn classify_cell(
+    boundary: &MultiPolygon<f64>,
+    boundary_bbox: &Rect<f64>,
+    boundary_segments: &[BoundarySegment],
+    cell_patch: &CellPatch,
+) -> CellClassification {
+    let cell_bounds = cell_patch.bounds();
+    if !rectangles_overlap(boundary_bbox, &cell_bounds) {
+        return CellClassification::Outside;
+    }
+
+    if boundary_segments
+        .iter()
+        .any(|segment| rectangles_overlap(&segment.bounds, &cell_bounds))
+    {
+        return CellClassification::BoundaryFringe;
+    }
+
+    let center = Point::new(
+        (cell_patch.x0 + cell_patch.x1) * 0.5,
+        (cell_patch.y0 + cell_patch.y1) * 0.5,
+    );
+    if boundary.contains(&center) {
+        CellClassification::Inside
+    } else {
+        CellClassification::Outside
+    }
+}
+
+fn collect_boundary_segments(boundary: &MultiPolygon<f64>) -> Vec<BoundarySegment> {
+    let mut segments = Vec::new();
+
+    for polygon in &boundary.0 {
+        collect_ring_segments(&mut segments, polygon.exterior());
+        for interior in polygon.interiors() {
+            collect_ring_segments(&mut segments, interior);
+        }
+    }
+
+    segments
+}
+
+fn collect_ring_segments(segments: &mut Vec<BoundarySegment>, ring: &LineString<f64>) {
+    for edge in ring.0.windows(2) {
+        let start = edge[0];
+        let end = edge[1];
+        segments.push(BoundarySegment {
+            bounds: Rect::new(
+                Coord {
+                    x: start.x.min(end.x),
+                    y: start.y.min(end.y),
+                },
+                Coord {
+                    x: start.x.max(end.x),
+                    y: start.y.max(end.y),
+                },
+            ),
+        });
+    }
+}
+
+fn rectangles_overlap(left: &Rect<f64>, right: &Rect<f64>) -> bool {
+    left.min().x <= right.max().x
+        && left.max().x >= right.min().x
+        && left.min().y <= right.max().y
+        && left.max().y >= right.min().y
 }
 
 fn append_polygon_surface(

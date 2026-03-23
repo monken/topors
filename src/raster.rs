@@ -152,6 +152,24 @@ pub fn build_terrain_grid(
 }
 
 impl TerrainGrid {
+    pub fn from_parts(
+        longitudes: Vec<f64>,
+        latitudes: Vec<f64>,
+        elevations: Vec<Option<f64>>,
+        contributing_tile_count: usize,
+        min_elevation: f64,
+        max_elevation: f64,
+    ) -> Self {
+        Self {
+            longitudes,
+            latitudes,
+            elevations,
+            contributing_tile_count,
+            min_elevation,
+            max_elevation,
+        }
+    }
+
     pub fn rows(&self) -> usize {
         self.latitudes.len()
     }

@@ -2,11 +2,13 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
-use geo_types::Rect;
+use geo::BooleanOps;
+use geo_types::{Coord, LineString, Polygon, Rect};
 use reqwest::blocking::Client;
 use reqwest::header::ACCEPT_ENCODING;
 
 use crate::error::{Result, ToporsError};
+use crate::geojson_input::Boundary;
 
 pub const AW3D30_TILE_LIST_URL: &str =
     "https://www.eorc.jaxa.jp/ALOS/jp/dataset/aw3d30/data/List_of_all_tiles_in_AW3D30.txt";
@@ -114,6 +116,18 @@ pub fn covering_tiles(bbox: &Rect<f64>) -> Result<Vec<Aw3d30TileId>> {
     Ok(tiles)
 }
 
+pub fn covering_boundary_tiles(boundary: &Boundary) -> Result<Vec<Aw3d30TileId>> {
+    let tiles = covering_tiles(&boundary.bbox)?;
+
+    Ok(tiles
+        .into_iter()
+        .filter(|tile_id| {
+            let overlap = tile_polygon(tile_id).intersection(boundary.polygons());
+            !overlap.0.is_empty()
+        })
+        .collect())
+}
+
 pub fn lookup_published_tiles(tile_ids: &[Aw3d30TileId]) -> Result<PublishedTileLookup> {
     let catalog = fetch_tile_catalog()?;
     Ok(lookup_tiles_in_catalog(tile_ids, &catalog))
@@ -190,13 +204,49 @@ fn validate_bbox(bbox: &Rect<f64>) -> Result<()> {
     Ok(())
 }
 
+fn tile_polygon(tile_id: &Aw3d30TileId) -> Polygon<f64> {
+    let west = tile_id.south_west_lon as f64;
+    let south = tile_id.south_west_lat as f64;
+    let east = west + 1.0;
+    let north = south + 1.0;
+
+    Polygon::new(
+        LineString::from(vec![
+            Coord { x: west, y: south },
+            Coord { x: east, y: south },
+            Coord { x: east, y: north },
+            Coord { x: west, y: north },
+            Coord { x: west, y: south },
+        ]),
+        vec![],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
-    use geo_types::{Coord, Rect};
+    use geo_types::{Coord, LineString, MultiPolygon, Polygon, Rect};
 
-    use super::{Aw3d30TileId, covering_tiles, lookup_tiles_in_catalog, parse_tile_catalog};
+    use super::{
+        Aw3d30TileId, covering_boundary_tiles, covering_tiles, lookup_tiles_in_catalog,
+        parse_tile_catalog,
+    };
+    use crate::geojson_input::Boundary;
+
+    fn rectangular_boundary(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Boundary {
+        Boundary::from_polygons(MultiPolygon(vec![Polygon::new(
+            LineString::from(vec![
+                Coord { x: min_x, y: min_y },
+                Coord { x: max_x, y: min_y },
+                Coord { x: max_x, y: max_y },
+                Coord { x: min_x, y: max_y },
+                Coord { x: min_x, y: min_y },
+            ]),
+            vec![],
+        )]))
+        .unwrap()
+    }
 
     #[test]
     fn selects_single_tile_for_simple_bbox() {
@@ -237,6 +287,34 @@ mod tests {
                     south_west_lon: 140,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn filters_bbox_tiles_to_boundary_overlap() {
+        let boundary = rectangular_boundary(139.1, 35.1, 139.8, 35.8);
+        let tiles = covering_boundary_tiles(&boundary).unwrap();
+
+        assert_eq!(
+            tiles,
+            vec![Aw3d30TileId {
+                south_west_lat: 35,
+                south_west_lon: 139,
+            }]
+        );
+    }
+
+    #[test]
+    fn skips_tiles_that_only_touch_boundary_edge() {
+        let boundary = rectangular_boundary(139.0, 35.0, 140.0, 36.0);
+        let tiles = covering_boundary_tiles(&boundary).unwrap();
+
+        assert_eq!(
+            tiles,
+            vec![Aw3d30TileId {
+                south_west_lat: 35,
+                south_west_lon: 139,
+            }]
         );
     }
 

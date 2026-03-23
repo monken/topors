@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use topors::aw3d30;
 use topors::aw3d30::download::{Credentials, TileDownloader, TileLocator};
-use topors::aw3d30::tiles::{covering_tiles, lookup_published_tiles};
+use topors::aw3d30::tiles::{covering_boundary_tiles, lookup_published_tiles};
 use topors::cli;
 use topors::cli::Args;
 use topors::error::{Result, ToporsError};
@@ -27,7 +27,7 @@ fn run() -> Result<()> {
     let args = Args::parse();
     let config = args.into_config()?;
     let boundary = Boundary::from_path(&config.geojson_path)?;
-    let planned_tiles = covering_tiles(&boundary.bbox)?;
+    let planned_tiles = covering_boundary_tiles(&boundary)?;
     let published_tiles = lookup_published_tiles(&planned_tiles)?;
     let credentials = Credentials::from_environment();
 

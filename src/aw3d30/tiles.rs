@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::{Duration, SystemTime};
 
 use geo::BooleanOps;
 use geo_types::{Coord, LineString, Polygon, Rect};
@@ -12,6 +15,9 @@ use crate::geojson_input::Boundary;
 
 pub const AW3D30_TILE_LIST_URL: &str =
     "https://www.eorc.jaxa.jp/ALOS/jp/dataset/aw3d30/data/List_of_all_tiles_in_AW3D30.txt";
+
+const TILE_CATALOG_CACHE_FILE: &str = "tile-catalog.txt";
+const TILE_CATALOG_CACHE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Aw3d30TileId {
@@ -134,6 +140,27 @@ pub fn lookup_published_tiles(tile_ids: &[Aw3d30TileId]) -> Result<PublishedTile
 }
 
 fn fetch_tile_catalog() -> Result<BTreeMap<Aw3d30TileId, String>> {
+    let cache_path = tile_catalog_cache_path();
+    if let Some(catalog) = load_cached_tile_catalog(&cache_path, false)? {
+        return Ok(catalog);
+    }
+
+    match fetch_tile_catalog_from_network() {
+        Ok(body) => {
+            persist_tile_catalog_cache(&cache_path, &body)?;
+            parse_tile_catalog(&body)
+        }
+        Err(error) => {
+            if let Some(catalog) = load_cached_tile_catalog(&cache_path, true)? {
+                return Ok(catalog);
+            }
+
+            Err(error)
+        }
+    }
+}
+
+fn fetch_tile_catalog_from_network() -> Result<String> {
     let body = Client::new()
         .get(AW3D30_TILE_LIST_URL)
         .header(ACCEPT_ENCODING, "identity")
@@ -141,9 +168,64 @@ fn fetch_tile_catalog() -> Result<BTreeMap<Aw3d30TileId, String>> {
         .error_for_status()?
         .bytes()?;
 
-    let body = String::from_utf8_lossy(&body);
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
 
-    parse_tile_catalog(&body)
+fn tile_catalog_cache_path() -> PathBuf {
+    if let Some(base) = dirs::cache_dir() {
+        return base
+            .join("topors")
+            .join("aw3d30")
+            .join(TILE_CATALOG_CACHE_FILE);
+    }
+
+    PathBuf::from(".topors-cache/aw3d30").join(TILE_CATALOG_CACHE_FILE)
+}
+
+fn load_cached_tile_catalog(
+    cache_path: &Path,
+    allow_stale: bool,
+) -> Result<Option<BTreeMap<Aw3d30TileId, String>>> {
+    let metadata = match fs::metadata(cache_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+
+    if !allow_stale {
+        let modified = match metadata.modified() {
+            Ok(modified) => modified,
+            Err(_) => return Ok(None),
+        };
+        if !cache_is_fresh(modified, SystemTime::now()) {
+            return Ok(None);
+        }
+    }
+
+    let body = match fs::read_to_string(cache_path) {
+        Ok(body) => body,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+
+    match parse_tile_catalog(&body) {
+        Ok(catalog) => Ok(Some(catalog)),
+        Err(_) => Ok(None),
+    }
+}
+
+fn persist_tile_catalog_cache(cache_path: &Path, body: &str) -> Result<()> {
+    if let Some(parent) = cache_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(cache_path, body)?;
+    Ok(())
+}
+
+fn cache_is_fresh(modified: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(modified)
+        .map(|age| age <= TILE_CATALOG_CACHE_MAX_AGE)
+        .unwrap_or(true)
 }
 
 fn parse_tile_catalog(body: &str) -> Result<BTreeMap<Aw3d30TileId, String>> {
@@ -225,12 +307,15 @@ fn tile_polygon(tile_id: &Aw3d30TileId) -> Polygon<f64> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::fs;
+    use std::time::{Duration, SystemTime};
 
     use geo_types::{Coord, LineString, MultiPolygon, Polygon, Rect};
+    use tempfile::tempdir;
 
     use super::{
-        Aw3d30TileId, covering_boundary_tiles, covering_tiles, lookup_tiles_in_catalog,
-        parse_tile_catalog,
+        Aw3d30TileId, cache_is_fresh, covering_boundary_tiles, covering_tiles,
+        load_cached_tile_catalog, lookup_tiles_in_catalog, parse_tile_catalog,
     };
     use crate::geojson_input::Boundary;
 
@@ -392,5 +477,41 @@ mod tests {
         assert_eq!(lookup.available.len(), 1);
         assert_eq!(lookup.unavailable.len(), 1);
         assert_eq!(lookup.available[0].version, "v4.1");
+    }
+
+    #[test]
+    fn treats_recent_catalog_cache_as_fresh() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+        let modified = now - Duration::from_secs(60);
+
+        assert!(cache_is_fresh(modified, now));
+    }
+
+    #[test]
+    fn treats_old_catalog_cache_as_stale() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
+        let modified = now - Duration::from_secs(2 * 24 * 60 * 60);
+
+        assert!(!cache_is_fresh(modified, now));
+    }
+
+    #[test]
+    fn loads_catalog_from_cache_file() {
+        let dir = tempdir().unwrap();
+        let cache_path = dir.path().join("tile-catalog.txt");
+        fs::write(&cache_path, "Tile name Version\nN035E139  v4.1\n").unwrap();
+
+        let catalog = load_cached_tile_catalog(&cache_path, true)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(
+            catalog[&Aw3d30TileId {
+                south_west_lat: 35,
+                south_west_lon: 139,
+            }],
+            "v4.1"
+        );
     }
 }

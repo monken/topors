@@ -45,6 +45,13 @@ pub struct Args {
 
     #[arg(
         long,
+        default_value_t = 0.0,
+        help = "Gaussian blur sigma in meters, applied after tiles are merged into one terrain grid"
+    )]
+    pub gaussian_blur: f64,
+
+    #[arg(
+        long,
         action = ArgAction::SetTrue,
         help = "Rotate the mesh to the minimum-area bounding rectangle orientation"
     )]
@@ -70,6 +77,7 @@ pub struct Config {
     pub max_extent: f64,
     pub z_exaggeration: f64,
     pub base_thickness: f64,
+    pub gaussian_blur: f64,
     pub rotate: bool,
     pub ascii_stl: bool,
     pub skip_download: bool,
@@ -89,6 +97,12 @@ impl Args {
             }
         }
 
+        if self.gaussian_blur < 0.0 {
+            return Err(ToporsError::InvalidScaleValue {
+                name: "gaussian-blur",
+            });
+        }
+
         Ok(Config {
             geojson_path: self.geojson_path,
             output_path: self.output_path,
@@ -98,6 +112,7 @@ impl Args {
             max_extent: self.max_extent,
             z_exaggeration: self.z_exaggeration,
             base_thickness: self.base_thickness,
+            gaussian_blur: self.gaussian_blur,
             rotate: self.rotate,
             ascii_stl: self.ascii_stl,
             skip_download: self.skip_download,
@@ -132,5 +147,14 @@ mod tests {
         let config = args.into_config().unwrap();
 
         assert!(config.rotate);
+    }
+
+    #[test]
+    fn accepts_zero_gaussian_blur() {
+        let args = Args::parse_from(["topors", "boundary.geojson", "terrain.stl"]);
+
+        let config = args.into_config().unwrap();
+
+        assert_eq!(config.gaussian_blur, 0.0);
     }
 }

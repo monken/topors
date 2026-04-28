@@ -10,9 +10,9 @@ use topors::cli::Args;
 use topors::error::{Result, ToporsError};
 use topors::geojson_input::Boundary;
 use topors::mesh::{
-    BoundaryTransform, boundary_longest_side_meters, build_terrain_mesh, local_projected_point,
+    BoundaryTransform, boundary_longest_side_meters, build_terrain_mesh,
 };
-use topors::raster::{build_terrain_grid, estimate_sampling_plan};
+use topors::raster::{apply_gaussian_blur, build_terrain_grid, estimate_sampling_plan};
 use topors::stl::write_binary_stl;
 
 fn main() -> ExitCode {
@@ -36,11 +36,12 @@ fn run() -> Result<()> {
 
     println!("Output path: {}", config.output_path.display());
     println!(
-        "Mesh settings: resolution={}mm max-extent={}mm z-exaggeration={} base-thickness={}mm rotate={} format={}",
+        "Mesh settings: resolution={}mm max-extent={}mm z-exaggeration={} base-thickness={}mm gaussian-blur={}m rotate={} format={}",
         config.resolution,
         config.max_extent,
         config.z_exaggeration,
         config.base_thickness,
+        config.gaussian_blur,
         config.rotate,
         if config.ascii_stl { "ascii" } else { "binary" }
     );
@@ -153,8 +154,20 @@ fn continue_after_inventory(
         sampling_plan.native_step_meters,
         sampling_plan.target_step_meters,
     );
+    let sample_step_meters = sampling_plan.native_step_meters * sampling_plan.sample_stride as f64;
 
     let terrain = build_terrain_grid(&boundary, &inventory.found, sampling_plan.sample_stride)?;
+    let terrain = if config.gaussian_blur > 0.0 {
+        let sigma_samples = config.gaussian_blur / sample_step_meters;
+        println!(
+            "Applying Gaussian blur: sigma={:.2}m ({:.2} sample step(s)) across merged terrain grid",
+            config.gaussian_blur,
+            sigma_samples,
+        );
+        apply_gaussian_blur(&terrain, sigma_samples)
+    } else {
+        terrain
+    };
     let terrain_summary = terrain.summary();
     println!(
         "Terrain sample summary: {} valid point(s) across {} tile(s), elevation range {:.2}m..{:.2}m",
@@ -166,7 +179,7 @@ fn continue_after_inventory(
 
     let mesh_scale = derive_mesh_scale(
         boundary_longest_side_meters,
-        &terrain,
+        sample_step_meters,
         config.resolution,
         config.max_extent,
     )?;
@@ -219,11 +232,10 @@ struct MeshScale {
 
 fn derive_mesh_scale(
     boundary_longest_side_meters: f64,
-    terrain: &topors::raster::TerrainGrid,
+    sample_step_meters: f64,
     resolution_mm: f64,
     max_extent_mm: f64,
 ) -> Result<MeshScale> {
-    let sample_step_meters = terrain_sample_step_meters(terrain);
     let longest_side_meters = boundary_longest_side_meters.max(sample_step_meters);
     let resolution_scale = resolution_mm / sample_step_meters;
     let extent_scale = max_extent_mm / longest_side_meters;
@@ -233,43 +245,6 @@ fn derive_mesh_scale(
         sample_step_meters,
         longest_side_meters,
     })
-}
-
-fn terrain_sample_step_meters(terrain: &topors::raster::TerrainGrid) -> f64 {
-    let origin_lon = (terrain.longitude(0) + terrain.longitude(terrain.cols() - 1)) / 2.0;
-    let origin_lat = (terrain.latitude(0) + terrain.latitude(terrain.rows() - 1)) / 2.0;
-    let mut steps = Vec::new();
-
-    for col in 1..terrain.cols() {
-        let prev = local_projected_point(
-            terrain.longitude(col - 1),
-            origin_lat,
-            origin_lon,
-            origin_lat,
-        );
-        let next =
-            local_projected_point(terrain.longitude(col), origin_lat, origin_lon, origin_lat);
-        let delta = (next[0] - prev[0]).abs();
-        if delta > 0.0 {
-            steps.push(delta);
-        }
-    }
-
-    for row in 1..terrain.rows() {
-        let prev = local_projected_point(
-            origin_lon,
-            terrain.latitude(row - 1),
-            origin_lon,
-            origin_lat,
-        );
-        let next = local_projected_point(origin_lon, terrain.latitude(row), origin_lon, origin_lat);
-        let delta = (next[1] - prev[1]).abs();
-        if delta > 0.0 {
-            steps.push(delta);
-        }
-    }
-
-    steps.into_iter().fold(f64::INFINITY, f64::min)
 }
 
 fn mesh_bounding_box_mm(triangles: &[Triangle]) -> Option<MeshBoundingBox> {

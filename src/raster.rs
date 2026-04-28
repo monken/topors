@@ -8,6 +8,7 @@ use crate::error::{Result, ToporsError};
 use crate::geojson_input::Boundary;
 
 const EARTH_RADIUS_METERS: f64 = 6_378_137.0;
+const AW3D30_TILE_AXIS_SAMPLES: i64 = 3_600;
 
 #[derive(Debug, Clone)]
 pub struct TerrainGrid {
@@ -34,6 +35,12 @@ pub struct SamplingPlan {
     pub target_step_meters: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SampleAccumulator {
+    sum: f64,
+    count: usize,
+}
+
 pub fn estimate_sampling_plan(
     boundary: &Boundary,
     resolved_tiles: &[ResolvedTile],
@@ -57,8 +64,6 @@ pub fn build_terrain_grid(
     let mut latitudes = BTreeMap::new();
     let mut points = BTreeMap::new();
     let mut contributing_tile_count = 0usize;
-    let mut min_elevation = f64::INFINITY;
-    let mut max_elevation = f64::NEG_INFINITY;
 
     for resolved_tile in resolved_tiles {
         let file = GeoTiffFile::open(&resolved_tile.path)?;
@@ -98,8 +103,18 @@ pub fn build_terrain_grid(
         let nodata = file.nodata().and_then(|value| value.parse::<f64>().ok());
         let mut tile_contributed = false;
 
-        let sampled_rows = sampled_indices(height, sample_stride);
-        let sampled_cols = sampled_indices(width, sample_stride);
+        let sampled_rows = sampled_indices(
+            height,
+            sample_stride,
+            resolved_tile.id.south_west_lat as i64 * AW3D30_TILE_AXIS_SAMPLES,
+            true,
+        );
+        let sampled_cols = sampled_indices(
+            width,
+            sample_stride,
+            resolved_tile.id.south_west_lon as i64 * AW3D30_TILE_AXIS_SAMPLES,
+            false,
+        );
 
         for &row in &sampled_rows {
             for &col in &sampled_cols {
@@ -121,9 +136,7 @@ pub fn build_terrain_grid(
                 let lat_key = quantize_coordinate(lat);
                 longitudes.entry(lon_key).or_insert(lon);
                 latitudes.entry(lat_key).or_insert(lat);
-                points.entry((lat_key, lon_key)).or_insert(value);
-                min_elevation = min_elevation.min(value);
-                max_elevation = max_elevation.max(value);
+                accumulate_sample(&mut points, (lat_key, lon_key), value);
                 tile_contributed = true;
             }
         }
@@ -152,10 +165,15 @@ pub fn build_terrain_grid(
         .collect::<BTreeMap<_, _>>();
 
     let mut elevations = vec![None; latitude_keys.len() * longitude_keys.len()];
-    for ((lat_key, lon_key), elevation) in points {
+    let mut min_elevation = f64::INFINITY;
+    let mut max_elevation = f64::NEG_INFINITY;
+    for ((lat_key, lon_key), sample) in points {
         let row = latitude_index[&lat_key];
         let col = longitude_index[&lon_key];
+        let elevation = sample.sum / sample.count as f64;
         elevations[row * longitude_keys.len() + col] = Some(elevation);
+        min_elevation = min_elevation.min(elevation);
+        max_elevation = max_elevation.max(elevation);
     }
 
     Ok(TerrainGrid {
@@ -172,6 +190,58 @@ pub fn build_terrain_grid(
         min_elevation,
         max_elevation,
     })
+}
+
+fn accumulate_sample(
+    points: &mut BTreeMap<(i64, i64), SampleAccumulator>,
+    key: (i64, i64),
+    value: f64,
+) {
+    let entry = points.entry(key).or_insert(SampleAccumulator { sum: 0.0, count: 0 });
+    entry.sum += value;
+    entry.count += 1;
+}
+
+pub fn apply_gaussian_blur(grid: &TerrainGrid, sigma_samples: f64) -> TerrainGrid {
+    if !sigma_samples.is_finite() || sigma_samples <= 0.0 {
+        return grid.clone();
+    }
+
+    let radius = (sigma_samples * 3.0).ceil() as usize;
+    if radius == 0 {
+        return grid.clone();
+    }
+
+    let kernel = gaussian_kernel(radius, sigma_samples);
+    let horizontal = blur_grid_axis(grid, &kernel, true);
+    let blurred = blur_grid_axis(
+        &TerrainGrid::from_parts(
+            grid.longitudes.clone(),
+            grid.latitudes.clone(),
+            horizontal,
+            grid.contributing_tile_count,
+            grid.min_elevation,
+            grid.max_elevation,
+        ),
+        &kernel,
+        false,
+    );
+
+    let mut min_elevation = f64::INFINITY;
+    let mut max_elevation = f64::NEG_INFINITY;
+    for elevation in blurred.iter().flatten().copied() {
+        min_elevation = min_elevation.min(elevation);
+        max_elevation = max_elevation.max(elevation);
+    }
+
+    TerrainGrid::from_parts(
+        grid.longitudes.clone(),
+        grid.latitudes.clone(),
+        blurred,
+        grid.contributing_tile_count,
+        min_elevation,
+        max_elevation,
+    )
 }
 
 fn estimate_native_step_meters(
@@ -291,12 +361,25 @@ impl TerrainGrid {
     }
 }
 
-fn sampled_indices(length: usize, stride: usize) -> Vec<usize> {
-    let mut indices = (0..length).step_by(stride).collect::<Vec<_>>();
-    let trailing = length.saturating_sub(1);
-    if indices.last().copied() != Some(trailing) {
-        indices.push(trailing);
+fn sampled_indices(length: usize, stride: usize, global_offset: i64, descending: bool) -> Vec<usize> {
+    let mut indices = Vec::new();
+
+    for index in 0..length {
+        let local_index = if descending {
+            (length - 1 - index) as i64
+        } else {
+            index as i64
+        };
+        let global_index = global_offset + local_index;
+        if global_index.rem_euclid(stride as i64) == 0 {
+            indices.push(index);
+        }
     }
+
+    if indices.is_empty() {
+        indices.push(0);
+    }
+
     indices
 }
 
@@ -313,6 +396,61 @@ fn rectangles_intersect(left: &Rect<f64>, right: &Rect<f64>) -> bool {
         && left.max().x >= right.min().x
         && left.min().y <= right.max().y
         && left.max().y >= right.min().y
+}
+
+fn gaussian_kernel(radius: usize, sigma_samples: f64) -> Vec<f64> {
+    let two_sigma_sq = 2.0 * sigma_samples * sigma_samples;
+
+    (0..=radius)
+        .map(|offset| (-((offset * offset) as f64) / two_sigma_sq).exp())
+        .collect()
+}
+
+fn blur_grid_axis(grid: &TerrainGrid, kernel: &[f64], horizontal: bool) -> Vec<Option<f64>> {
+    let rows = grid.rows();
+    let cols = grid.cols();
+    let radius = kernel.len() - 1;
+    let mut blurred = vec![None; rows * cols];
+
+    for row in 0..rows {
+        for col in 0..cols {
+            let index = row * cols + col;
+            if grid.elevations[index].is_none() {
+                continue;
+            }
+
+            let mut weighted_sum = 0.0;
+            let mut weight_sum = 0.0;
+
+            for offset in -(radius as isize)..=(radius as isize) {
+                let sample_row = if horizontal { row as isize } else { row as isize + offset };
+                let sample_col = if horizontal { col as isize + offset } else { col as isize };
+
+                if sample_row < 0
+                    || sample_row >= rows as isize
+                    || sample_col < 0
+                    || sample_col >= cols as isize
+                {
+                    continue;
+                }
+
+                let sample_index = sample_row as usize * cols + sample_col as usize;
+                let Some(sample) = grid.elevations[sample_index] else {
+                    continue;
+                };
+
+                let weight = kernel[offset.unsigned_abs()];
+                weighted_sum += sample * weight;
+                weight_sum += weight;
+            }
+
+            if weight_sum > 0.0 {
+                blurred[index] = Some(weighted_sum / weight_sum);
+            }
+        }
+    }
+
+    blurred
 }
 
 fn derive_sample_stride(native_step_meters: f64, target_step_meters: f64) -> usize {
@@ -347,9 +485,10 @@ mod tests {
     use geo_types::{Coord, Rect};
 
     use super::{
-        TerrainGrid, contains_coordinate, derive_sample_stride, rectangles_intersect,
-        sampled_indices,
+        TerrainGrid, SampleAccumulator, accumulate_sample, apply_gaussian_blur,
+        contains_coordinate, derive_sample_stride, rectangles_intersect, sampled_indices,
     };
+    use std::collections::BTreeMap;
 
     #[test]
     fn detects_intersecting_rectangles() {
@@ -386,10 +525,16 @@ mod tests {
     }
 
     #[test]
-    fn sampling_includes_trailing_edge() {
-        assert_eq!(sampled_indices(5, 2), vec![0, 2, 4]);
-        assert_eq!(sampled_indices(6, 4), vec![0, 4, 5]);
-        assert_eq!(sampled_indices(1, 1), vec![0]);
+    fn sampling_aligns_across_tile_boundaries() {
+        assert_eq!(sampled_indices(6, 4, 0, false), vec![0, 4]);
+        assert_eq!(sampled_indices(6, 4, 6, false), vec![2]);
+        assert_eq!(sampled_indices(6, 4, 0, true), vec![1, 5]);
+        assert_eq!(sampled_indices(6, 4, 6, true), vec![3]);
+    }
+
+    #[test]
+    fn sampling_falls_back_when_window_has_no_phase_match() {
+        assert_eq!(sampled_indices(1, 4, 1, false), vec![0]);
     }
 
     #[test]
@@ -398,5 +543,57 @@ mod tests {
         assert_eq!(derive_sample_stride(30.0, 30.0), 1);
         assert_eq!(derive_sample_stride(30.0, 45.0), 2);
         assert_eq!(derive_sample_stride(30.0, 90.0), 3);
+    }
+
+    #[test]
+    fn gaussian_blur_preserves_gaps() {
+        let grid = TerrainGrid::from_parts(
+            vec![0.0, 1.0, 2.0, 3.0, 4.0],
+            vec![0.0],
+            vec![Some(0.0), Some(0.0), None, Some(10.0), Some(10.0)],
+            2,
+            0.0,
+            10.0,
+        );
+
+        let blurred = apply_gaussian_blur(&grid, 1.0);
+
+        assert_eq!(blurred.elevation(0, 2), None);
+        assert!(blurred.elevation(0, 1).unwrap() < 1.0);
+        assert!(blurred.elevation(0, 3).unwrap() > 9.0);
+    }
+
+    #[test]
+    fn gaussian_blur_smooths_across_tile_seams_once_grid_is_merged() {
+        let grid = TerrainGrid::from_parts(
+            vec![0.0, 1.0, 2.0, 3.0],
+            vec![0.0],
+            vec![Some(0.0), Some(0.0), Some(10.0), Some(10.0)],
+            2,
+            0.0,
+            10.0,
+        );
+
+        let blurred = apply_gaussian_blur(&grid, 1.0);
+
+        assert!(blurred.elevation(0, 1).unwrap() > 0.0);
+        assert!(blurred.elevation(0, 2).unwrap() < 10.0);
+    }
+
+    #[test]
+    fn averages_duplicate_overlap_samples_when_merging_tiles() {
+        let mut points = BTreeMap::new();
+
+        accumulate_sample(&mut points, (1, 2), 100.0);
+        accumulate_sample(&mut points, (1, 2), 104.0);
+        accumulate_sample(&mut points, (1, 2), 96.0);
+
+        assert_eq!(
+            points.get(&(1, 2)),
+            Some(&SampleAccumulator {
+                sum: 300.0,
+                count: 3,
+            })
+        );
     }
 }

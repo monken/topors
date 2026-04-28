@@ -168,6 +168,11 @@ pub fn build_terrain_mesh(
                 CellClassification::Inside => {
                     cell_active[cell_index] = true;
                     append_full_cell(&mut triangles, v00, v01, v10, v11, base_z as f32);
+                    collect_polygon_edges(
+                        &mut boundary_edges,
+                        &projected_cell_polygon(v00, v10, v11, v01),
+                        &cell_patch,
+                    );
                     continue;
                 }
                 CellClassification::BoundaryFringe => {}
@@ -965,6 +970,7 @@ mod tests {
     use super::{
         BoundaryTransform, boundary_longest_side_meters, build_terrain_mesh,
         normalize_half_turn_rotation,
+        projected_xy, quantized_xy,
         transformed_projected_point,
     };
 
@@ -1029,6 +1035,37 @@ mod tests {
             (vertex[1] as f64 * 1_000_000.0).round() as i64,
             (vertex[2] as f64 * 1_000_000.0).round() as i64,
         )
+    }
+
+    fn count_wall_triangles_on_segment(
+        triangles: &[Triangle],
+        start: [f32; 2],
+        end: [f32; 2],
+        base_z: f32,
+    ) -> usize {
+        let start_key = quantized_xy(start[0] as f64, start[1] as f64);
+        let end_key = quantized_xy(end[0] as f64, end[1] as f64);
+        let base_key = (base_z as f64 * 1_000_000.0).round() as i64;
+
+        triangles
+            .iter()
+            .filter(|triangle| {
+                let xy_keys = triangle
+                    .vertices
+                    .iter()
+                    .map(|vertex| quantized_xy(vertex.0[0] as f64, vertex.0[1] as f64))
+                    .collect::<Vec<_>>();
+                let z_keys = triangle
+                    .vertices
+                    .iter()
+                    .map(|vertex| (vertex.0[2] as f64 * 1_000_000.0).round() as i64)
+                    .collect::<Vec<_>>();
+
+                xy_keys.iter().all(|key| *key == start_key || *key == end_key)
+                    && z_keys.contains(&base_key)
+                    && z_keys.iter().any(|key| *key != base_key)
+            })
+            .count()
     }
 
     #[test]
@@ -1221,6 +1258,35 @@ mod tests {
             .fold(f32::INFINITY, f32::min);
 
         assert_eq!(min_z, 0.5);
+    }
+
+    #[test]
+    fn avoids_boundary_walls_on_internal_full_to_fringe_grid_edges() {
+        let boundary = square_boundary(0.5, 0.5, 2.5, 2.5);
+        let grid = TerrainGrid {
+            longitudes: vec![0.0, 1.0, 2.0, 3.0],
+            latitudes: vec![3.0, 2.0, 1.0, 0.0],
+            elevations: vec![
+                Some(10.0), Some(11.0), Some(12.0), Some(13.0),
+                Some(11.0), Some(12.0), Some(13.0), Some(14.0),
+                Some(12.0), Some(13.0), Some(14.0), Some(15.0),
+                Some(13.0), Some(14.0), Some(15.0), Some(16.0),
+            ],
+            contributing_tile_count: 1,
+            min_elevation: 10.0,
+            max_elevation: 16.0,
+        };
+        let transform = BoundaryTransform::from_boundary(&boundary, false);
+        let triangles = build_terrain_mesh(&boundary, &grid, transform, 1.0, 1.0, 2.0);
+        let base_z = 8.0_f32;
+        let start = projected_xy(2.0, 2.0, transform, 1.0);
+        let end = projected_xy(2.0, 1.0, transform, 1.0);
+
+        assert_eq!(
+            count_wall_triangles_on_segment(&triangles, start, end, base_z),
+            0,
+            "shared full/fringe grid edge should not generate shell wall triangles"
+        );
     }
 
     #[test]

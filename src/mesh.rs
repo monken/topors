@@ -863,8 +863,20 @@ fn minimum_rotated_rect_rotation(boundary: &Boundary, origin_lon: f64, origin_la
     projected
         .minimum_rotated_rect()
         .and_then(|rectangle| rectangle_long_edge_angle(&rectangle))
-        .map(|angle| -angle)
+        .map(|angle| normalize_half_turn_rotation(-angle))
         .unwrap_or(0.0)
+}
+
+fn normalize_half_turn_rotation(rotation_radians: f64) -> f64 {
+    let half_turn = std::f64::consts::PI;
+    let quarter_turn = std::f64::consts::FRAC_PI_2;
+    let normalized = (rotation_radians + quarter_turn).rem_euclid(half_turn) - quarter_turn;
+
+    if normalized <= -quarter_turn {
+        normalized + half_turn
+    } else {
+        normalized
+    }
 }
 
 fn rectangle_long_edge_angle(rectangle: &Polygon<f64>) -> Option<f64> {
@@ -953,6 +965,7 @@ mod tests {
 
     use super::{
         BoundaryTransform, boundary_longest_side_meters, build_terrain_mesh,
+        normalize_half_turn_rotation,
         transformed_projected_point,
     };
 
@@ -1181,6 +1194,16 @@ mod tests {
             boundary_longest_side_meters(&boundary, rotated)
                 >= boundary_longest_side_meters(&boundary, unrotated)
         );
+    }
+
+    #[test]
+    fn normalizes_rotation_to_smallest_equivalent_turn() {
+        let thirty_degrees = 30_f64.to_radians();
+        let one_hundred_fifty_degrees = 150_f64.to_radians();
+
+        assert!((normalize_half_turn_rotation(one_hundred_fifty_degrees) + thirty_degrees).abs() < 1e-12);
+        assert!((normalize_half_turn_rotation(-one_hundred_fifty_degrees) - thirty_degrees).abs() < 1e-12);
+        assert!((normalize_half_turn_rotation(thirty_degrees) - thirty_degrees).abs() < 1e-12);
     }
 
     fn bounds_for_boundary(boundary: &Boundary, transform: BoundaryTransform) -> (f64, f64, f64, f64) {

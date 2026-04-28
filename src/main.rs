@@ -1,6 +1,7 @@
 use std::process::ExitCode;
 
 use clap::Parser;
+use stl_io::Triangle;
 use topors::aw3d30;
 use topors::aw3d30::download::{Credentials, TileDownloader, TileLocator};
 use topors::aw3d30::tiles::{covering_boundary_tiles, lookup_published_tiles};
@@ -186,14 +187,28 @@ fn continue_after_inventory(
         config.z_exaggeration,
         config.base_thickness,
     );
+    let mesh_bounds = mesh_bounding_box_mm(&triangles);
     write_binary_stl(&config.output_path, &triangles)?;
     println!(
         "Wrote binary STL with {} triangle(s) to {}",
         triangles.len(),
         config.output_path.display()
     );
+    if let Some(bounds) = mesh_bounds {
+        println!(
+            "Mesh bounding box: x={:.2}mm y={:.2}mm z={:.2}mm",
+            bounds.x_mm, bounds.y_mm, bounds.z_mm,
+        );
+    }
 
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MeshBoundingBox {
+    x_mm: f32,
+    y_mm: f32,
+    z_mm: f32,
 }
 
 struct MeshScale {
@@ -255,4 +270,60 @@ fn terrain_sample_step_meters(terrain: &topors::raster::TerrainGrid) -> f64 {
     }
 
     steps.into_iter().fold(f64::INFINITY, f64::min)
+}
+
+fn mesh_bounding_box_mm(triangles: &[Triangle]) -> Option<MeshBoundingBox> {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut min_z = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut max_z = f32::NEG_INFINITY;
+    let mut has_vertex = false;
+
+    for triangle in triangles {
+        for vertex in &triangle.vertices {
+            has_vertex = true;
+            min_x = min_x.min(vertex.0[0]);
+            min_y = min_y.min(vertex.0[1]);
+            min_z = min_z.min(vertex.0[2]);
+            max_x = max_x.max(vertex.0[0]);
+            max_y = max_y.max(vertex.0[1]);
+            max_z = max_z.max(vertex.0[2]);
+        }
+    }
+
+    has_vertex.then_some(MeshBoundingBox {
+        x_mm: max_x - min_x,
+        y_mm: max_y - min_y,
+        z_mm: max_z - min_z,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use stl_io::{Normal, Vertex};
+
+    use super::{MeshBoundingBox, mesh_bounding_box_mm};
+
+    #[test]
+    fn reports_mesh_bounding_box_in_mm() {
+        let triangles = vec![stl_io::Triangle {
+            normal: Normal::new([0.0, 0.0, 1.0]),
+            vertices: [
+                Vertex::new([2.0, 4.0, 1.5]),
+                Vertex::new([8.5, -1.0, 6.0]),
+                Vertex::new([-3.0, 2.5, 3.0]),
+            ],
+        }];
+
+        assert_eq!(
+            mesh_bounding_box_mm(&triangles),
+            Some(MeshBoundingBox {
+                x_mm: 11.5,
+                y_mm: 5.0,
+                z_mm: 4.5,
+            })
+        );
+    }
 }

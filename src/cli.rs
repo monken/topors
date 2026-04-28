@@ -43,6 +43,13 @@ pub struct Args {
     #[arg(long, default_value_t = 2.0)]
     pub base_thickness: f64,
 
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        help = "Rotate the mesh to the minimum-area bounding rectangle orientation"
+    )]
+    pub rotate: bool,
+
     #[arg(long, action = ArgAction::SetTrue)]
     pub ascii_stl: bool,
 
@@ -63,6 +70,7 @@ pub struct Config {
     pub max_extent: f64,
     pub z_exaggeration: f64,
     pub base_thickness: f64,
+    pub rotate: bool,
     pub ascii_stl: bool,
     pub skip_download: bool,
     pub plan_only: bool,
@@ -90,6 +98,7 @@ impl Args {
             max_extent: self.max_extent,
             z_exaggeration: self.z_exaggeration,
             base_thickness: self.base_thickness,
+            rotate: self.rotate,
             ascii_stl: self.ascii_stl,
             skip_download: self.skip_download,
             plan_only: self.plan_only,
@@ -103,4 +112,25 @@ fn default_cache_dir() -> PathBuf {
     }
 
     PathBuf::from(".topors-cache/aw3d30")
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::Args;
+
+    #[test]
+    fn enables_rotation_flag() {
+        let args = Args::parse_from([
+            "topors",
+            "boundary.geojson",
+            "terrain.stl",
+            "--rotate",
+        ]);
+
+        let config = args.into_config().unwrap();
+
+        assert!(config.rotate);
+    }
 }

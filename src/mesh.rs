@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use geo::{
-    BooleanOps, BoundingRect, Contains, Coord, LineString, MultiPolygon, Point, Polygon, Rect,
-    TriangulateEarcut,
+    BooleanOps, BoundingRect, Contains, Coord, LineString, MinimumRotatedRect, MultiPolygon,
+    Point, Polygon, Rect, TriangulateEarcut,
 };
 use stl_io::{Normal, Triangle, Vertex};
 
@@ -11,6 +11,31 @@ use crate::raster::TerrainGrid;
 
 const EARTH_RADIUS_METERS: f64 = 6_378_137.0;
 
+#[derive(Debug, Clone, Copy)]
+pub struct BoundaryTransform {
+    pub origin_lon: f64,
+    pub origin_lat: f64,
+    pub rotation_radians: f64,
+}
+
+impl BoundaryTransform {
+    pub fn from_boundary(boundary: &Boundary, rotate: bool) -> Self {
+        let origin_lon = (boundary.bbox.min().x + boundary.bbox.max().x) * 0.5;
+        let origin_lat = (boundary.bbox.min().y + boundary.bbox.max().y) * 0.5;
+        let rotation_radians = if rotate {
+            minimum_rotated_rect_rotation(boundary, origin_lon, origin_lat)
+        } else {
+            0.0
+        };
+
+        Self {
+            origin_lon,
+            origin_lat,
+            rotation_radians,
+        }
+    }
+}
+
 pub fn local_projected_point(lon: f64, lat: f64, origin_lon: f64, origin_lat: f64) -> [f64; 2] {
     let x = (lon - origin_lon).to_radians() * EARTH_RADIUS_METERS * origin_lat.to_radians().cos();
     let y = (lat - origin_lat).to_radians() * EARTH_RADIUS_METERS;
@@ -18,9 +43,40 @@ pub fn local_projected_point(lon: f64, lat: f64, origin_lon: f64, origin_lat: f6
     [x, y]
 }
 
+pub fn transformed_projected_point(
+    lon: f64,
+    lat: f64,
+    transform: BoundaryTransform,
+) -> [f64; 2] {
+    let [x, y] = local_projected_point(lon, lat, transform.origin_lon, transform.origin_lat);
+    rotate_xy([x, y], transform.rotation_radians)
+}
+
+pub fn boundary_longest_side_meters(boundary: &Boundary, transform: BoundaryTransform) -> f64 {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+
+    for polygon in &boundary.polygons().0 {
+        for ring in std::iter::once(polygon.exterior()).chain(polygon.interiors().iter()) {
+            for coord in &ring.0 {
+                let [x, y] = transformed_projected_point(coord.x, coord.y, transform);
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+
+    (max_x - min_x).max(max_y - min_y)
+}
+
 pub fn build_terrain_mesh(
     boundary: &Boundary,
     grid: &TerrainGrid,
+    transform: BoundaryTransform,
     xy_scale: f64,
     z_exaggeration: f64,
     base_thickness: f64,
@@ -31,8 +87,10 @@ pub fn build_terrain_mesh(
         return Vec::new();
     }
 
-    let origin_lon = (grid.longitude(0) + grid.longitude(cols - 1)) / 2.0;
-    let origin_lat = (grid.latitude(0) + grid.latitude(rows - 1)) / 2.0;
+    let mesh_transform = BoundaryTransform {
+        rotation_radians: 0.0,
+        ..transform
+    };
     let z_scale = xy_scale * z_exaggeration;
     let scaled_base_thickness = base_thickness * xy_scale;
     let min_z = grid.summary().min_elevation * z_scale;
@@ -48,7 +106,7 @@ pub fn build_terrain_mesh(
         }
     }
 
-    let projected_boundary = project_boundary(boundary, origin_lon, origin_lat, xy_scale);
+    let projected_boundary = project_boundary(boundary, mesh_transform, xy_scale);
     let boundary_bbox = projected_boundary
         .bounding_rect()
         .expect("projected boundary should have a bounding box");
@@ -64,13 +122,12 @@ pub fn build_terrain_mesh(
                 continue;
             }
 
-            let v00 = top_vertex(grid, row, col, origin_lon, origin_lat, xy_scale, z_scale);
+            let v00 = top_vertex(grid, row, col, mesh_transform, xy_scale, z_scale);
             let v01 = top_vertex(
                 grid,
                 row,
                 col + 1,
-                origin_lon,
-                origin_lat,
+                mesh_transform,
                 xy_scale,
                 z_scale,
             );
@@ -78,8 +135,7 @@ pub fn build_terrain_mesh(
                 grid,
                 row + 1,
                 col,
-                origin_lon,
-                origin_lat,
+                mesh_transform,
                 xy_scale,
                 z_scale,
             );
@@ -87,8 +143,7 @@ pub fn build_terrain_mesh(
                 grid,
                 row + 1,
                 col + 1,
-                origin_lon,
-                origin_lat,
+                mesh_transform,
                 xy_scale,
                 z_scale,
             );
@@ -142,7 +197,7 @@ pub fn build_terrain_mesh(
 
     let components = connected_components(&cell_active, rows - 1, cols - 1);
     if components.len() > 1 {
-        let bridge_half_width = estimate_bridge_half_width(grid, origin_lon, origin_lat, xy_scale);
+        let bridge_half_width = estimate_bridge_half_width(grid, mesh_transform, xy_scale);
         let bridge_top_z = base_z as f32 + (scaled_base_thickness * 0.05).max(0.5) as f32;
 
         for window in components.windows(2) {
@@ -150,16 +205,14 @@ pub fn build_terrain_mesh(
                 grid,
                 window[0][0].0,
                 window[0][0].1,
-                origin_lon,
-                origin_lat,
+                mesh_transform,
                 xy_scale,
             );
             let end = cell_center(
                 grid,
                 window[1][0].0,
                 window[1][0].1,
-                origin_lon,
-                origin_lat,
+                mesh_transform,
                 xy_scale,
             );
 
@@ -172,6 +225,10 @@ pub fn build_terrain_mesh(
                 bridge_top_z,
             );
         }
+    }
+
+    if transform.rotation_radians != 0.0 {
+        rotate_triangles_in_place(&mut triangles, transform.rotation_radians);
     }
 
     triangles
@@ -233,8 +290,7 @@ struct BoundarySegment {
 
 fn project_boundary(
     boundary: &Boundary,
-    origin_lon: f64,
-    origin_lat: f64,
+    transform: BoundaryTransform,
     xy_scale: f64,
 ) -> MultiPolygon<f64> {
     MultiPolygon(
@@ -242,38 +298,36 @@ fn project_boundary(
             .polygons()
             .0
             .iter()
-            .map(|polygon| project_polygon(polygon, origin_lon, origin_lat, xy_scale))
+            .map(|polygon| project_polygon(polygon, transform, xy_scale))
             .collect(),
     )
 }
 
 fn project_polygon(
     polygon: &Polygon<f64>,
-    origin_lon: f64,
-    origin_lat: f64,
+    transform: BoundaryTransform,
     xy_scale: f64,
 ) -> Polygon<f64> {
     Polygon::new(
-        project_line_string(polygon.exterior(), origin_lon, origin_lat, xy_scale),
+        project_line_string(polygon.exterior(), transform, xy_scale),
         polygon
             .interiors()
             .iter()
-            .map(|ring| project_line_string(ring, origin_lon, origin_lat, xy_scale))
+            .map(|ring| project_line_string(ring, transform, xy_scale))
             .collect(),
     )
 }
 
 fn project_line_string(
     line: &LineString<f64>,
-    origin_lon: f64,
-    origin_lat: f64,
+    transform: BoundaryTransform,
     xy_scale: f64,
 ) -> LineString<f64> {
     LineString(
         line.0
             .iter()
             .map(|coord| {
-                let projected = projected_xy(coord.x, coord.y, origin_lon, origin_lat, xy_scale);
+                let projected = projected_xy(coord.x, coord.y, transform, xy_scale);
                 Coord {
                     x: projected[0] as f64,
                     y: projected[1] as f64,
@@ -615,8 +669,7 @@ fn orthogonal_neighbors(row: usize, col: usize, rows: usize, cols: usize) -> Vec
 
 fn estimate_bridge_half_width(
     grid: &TerrainGrid,
-    origin_lon: f64,
-    origin_lat: f64,
+    transform: BoundaryTransform,
     xy_scale: f64,
 ) -> f32 {
     let mut spacings = Vec::new();
@@ -624,16 +677,14 @@ fn estimate_bridge_half_width(
     if grid.cols() > 1 {
         let left = projected_xy(
             grid.longitude(0),
-            origin_lat,
-            origin_lon,
-            origin_lat,
+            transform.origin_lat,
+            transform,
             xy_scale,
         );
         let right = projected_xy(
             grid.longitude(1),
-            origin_lat,
-            origin_lon,
-            origin_lat,
+            transform.origin_lat,
+            transform,
             xy_scale,
         );
         spacings.push(distance_2d(left, right));
@@ -641,17 +692,15 @@ fn estimate_bridge_half_width(
 
     if grid.rows() > 1 {
         let top = projected_xy(
-            origin_lon,
+            transform.origin_lon,
             grid.latitude(0),
-            origin_lon,
-            origin_lat,
+            transform,
             xy_scale,
         );
         let bottom = projected_xy(
-            origin_lon,
+            transform.origin_lon,
             grid.latitude(1),
-            origin_lon,
-            origin_lat,
+            transform,
             xy_scale,
         );
         spacings.push(distance_2d(top, bottom));
@@ -664,30 +713,27 @@ fn cell_center(
     grid: &TerrainGrid,
     row: usize,
     col: usize,
-    origin_lon: f64,
-    origin_lat: f64,
+    transform: BoundaryTransform,
     xy_scale: f64,
 ) -> [f32; 2] {
     let a = projected_xy(
         grid.longitude(col),
         grid.latitude(row),
-        origin_lon,
-        origin_lat,
+        transform,
         xy_scale,
     );
     let b = projected_xy(
         grid.longitude(col + 1),
         grid.latitude(row + 1),
-        origin_lon,
-        origin_lat,
+        transform,
         xy_scale,
     );
 
     [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]
 }
 
-fn projected_xy(lon: f64, lat: f64, origin_lon: f64, origin_lat: f64, xy_scale: f64) -> [f32; 2] {
-    let [x, y] = local_projected_point(lon, lat, origin_lon, origin_lat);
+fn projected_xy(lon: f64, lat: f64, transform: BoundaryTransform, xy_scale: f64) -> [f32; 2] {
+    let [x, y] = transformed_projected_point(lon, lat, transform);
 
     [(x * xy_scale) as f32, (y * xy_scale) as f32]
 }
@@ -748,8 +794,7 @@ fn top_vertex(
     grid: &TerrainGrid,
     row: usize,
     col: usize,
-    origin_lon: f64,
-    origin_lat: f64,
+    transform: BoundaryTransform,
     xy_scale: f64,
     z_scale: f64,
 ) -> [f32; 3] {
@@ -757,13 +802,115 @@ fn top_vertex(
     let lat = grid.latitude(row);
     let elevation = grid.elevation(row, col).unwrap_or_default();
 
-    let [x, y] = local_projected_point(lon, lat, origin_lon, origin_lat);
+    let [x, y] = transformed_projected_point(lon, lat, transform);
 
     [
         (x * xy_scale) as f32,
         (y * xy_scale) as f32,
         (elevation * z_scale) as f32,
     ]
+}
+
+fn minimum_rotated_rect_rotation(boundary: &Boundary, origin_lon: f64, origin_lat: f64) -> f64 {
+    let projected = MultiPolygon(
+        boundary
+            .polygons()
+            .0
+            .iter()
+            .map(|polygon| {
+                Polygon::new(
+                    LineString(
+                        polygon
+                            .exterior()
+                            .0
+                            .iter()
+                            .map(|coord| {
+                                let [x, y] = local_projected_point(
+                                    coord.x,
+                                    coord.y,
+                                    origin_lon,
+                                    origin_lat,
+                                );
+                                Coord { x, y }
+                            })
+                            .collect(),
+                    ),
+                    polygon
+                        .interiors()
+                        .iter()
+                        .map(|ring| {
+                            LineString(
+                                ring.0
+                                    .iter()
+                                    .map(|coord| {
+                                        let [x, y] = local_projected_point(
+                                            coord.x,
+                                            coord.y,
+                                            origin_lon,
+                                            origin_lat,
+                                        );
+                                        Coord { x, y }
+                                    })
+                                    .collect(),
+                            )
+                        })
+                        .collect(),
+                )
+            })
+            .collect(),
+    );
+
+    projected
+        .minimum_rotated_rect()
+        .and_then(|rectangle| rectangle_long_edge_angle(&rectangle))
+        .map(|angle| -angle)
+        .unwrap_or(0.0)
+}
+
+fn rectangle_long_edge_angle(rectangle: &Polygon<f64>) -> Option<f64> {
+    rectangle
+        .exterior()
+        .0
+        .windows(2)
+        .filter_map(|edge| {
+            let dx = edge[1].x - edge[0].x;
+            let dy = edge[1].y - edge[0].y;
+            let length_sq = dx * dx + dy * dy;
+            if length_sq <= f64::EPSILON {
+                None
+            } else {
+                Some((length_sq, dy.atan2(dx)))
+            }
+        })
+        .max_by(|left, right| left.0.partial_cmp(&right.0).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(_, angle)| angle)
+}
+
+fn rotate_xy(point: [f64; 2], rotation_radians: f64) -> [f64; 2] {
+    let sin = rotation_radians.sin();
+    let cos = rotation_radians.cos();
+
+    [
+        point[0] * cos - point[1] * sin,
+        point[0] * sin + point[1] * cos,
+    ]
+}
+
+fn rotate_triangles_in_place(triangles: &mut [Triangle], rotation_radians: f64) {
+    for triangle in triangles {
+        for vertex in &mut triangle.vertices {
+            let [x, y] = rotate_xy([vertex.0[0] as f64, vertex.0[1] as f64], rotation_radians);
+            vertex.0[0] = x as f32;
+            vertex.0[1] = y as f32;
+        }
+
+        let [nx, ny] = rotate_xy(
+            [triangle.normal.0[0] as f64, triangle.normal.0[1] as f64],
+            rotation_radians,
+        );
+        triangle.normal.0[0] = nx as f32;
+        triangle.normal.0[1] = ny as f32;
+    }
 }
 
 fn triangle(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Triangle {
@@ -804,7 +951,10 @@ mod tests {
     use crate::geojson_input::Boundary;
     use crate::raster::TerrainGrid;
 
-    use super::build_terrain_mesh;
+    use super::{
+        BoundaryTransform, boundary_longest_side_meters, build_terrain_mesh,
+        transformed_projected_point,
+    };
 
     fn square_boundary(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Boundary {
         Boundary::from_polygons(MultiPolygon(vec![Polygon::new(
@@ -881,7 +1031,14 @@ mod tests {
             max_elevation: 10.0,
         };
 
-        let triangles = build_terrain_mesh(&boundary, &grid, 1.0, 1.0, 2.0);
+        let triangles = build_terrain_mesh(
+            &boundary,
+            &grid,
+            BoundaryTransform::from_boundary(&boundary, false),
+            1.0,
+            1.0,
+            2.0,
+        );
         assert_eq!(triangles.len(), 12);
         assert_watertight(&triangles);
     }
@@ -914,7 +1071,14 @@ mod tests {
             max_elevation: 20.0,
         };
 
-        let triangles = build_terrain_mesh(&boundary, &grid, 1.0, 1.0, 2.0);
+        let triangles = build_terrain_mesh(
+            &boundary,
+            &grid,
+            BoundaryTransform::from_boundary(&boundary, false),
+            1.0,
+            1.0,
+            2.0,
+        );
         assert_eq!(triangles.len(), 36);
         assert_watertight(&triangles);
     }
@@ -931,8 +1095,110 @@ mod tests {
             max_elevation: 10.0,
         };
 
-        let triangles = build_terrain_mesh(&boundary, &grid, 1.0, 1.0, 2.0);
+        let triangles = build_terrain_mesh(
+            &boundary,
+            &grid,
+            BoundaryTransform::from_boundary(&boundary, false),
+            1.0,
+            1.0,
+            2.0,
+        );
         assert_eq!(triangles.len(), 8);
         assert_watertight(&triangles);
+    }
+
+    #[test]
+    fn keeps_rotated_mesh_watertight() {
+        let boundary = Boundary::from_polygons(MultiPolygon(vec![Polygon::new(
+            LineString(vec![
+                Coord { x: -0.001308, y: -0.001949 },
+                Coord { x: 0.001949, y: -0.000051 },
+                Coord { x: 0.001308, y: 0.001949 },
+                Coord { x: -0.001949, y: 0.000051 },
+                Coord { x: -0.001308, y: -0.001949 },
+            ]),
+            Vec::new(),
+        )]))
+        .unwrap();
+        let grid = TerrainGrid {
+            longitudes: vec![-0.002, 0.0, 0.002],
+            latitudes: vec![0.002, 0.0, -0.002],
+            elevations: vec![
+                Some(10.0),
+                Some(11.0),
+                Some(12.0),
+                Some(11.0),
+                Some(12.0),
+                Some(13.0),
+                Some(12.0),
+                Some(13.0),
+                Some(14.0),
+            ],
+            contributing_tile_count: 1,
+            min_elevation: 10.0,
+            max_elevation: 14.0,
+        };
+
+        let triangles = build_terrain_mesh(
+            &boundary,
+            &grid,
+            BoundaryTransform::from_boundary(&boundary, true),
+            1.0,
+            1.0,
+            2.0,
+        );
+
+        assert!(!triangles.is_empty());
+        assert_watertight(&triangles);
+    }
+
+    #[test]
+    fn rotates_boundary_to_minimum_area_orientation() {
+        let boundary = Boundary::from_polygons(MultiPolygon(vec![Polygon::new(
+            LineString(vec![
+                Coord { x: -0.001308, y: -0.001949 },
+                Coord { x: 0.001949, y: -0.000051 },
+                Coord { x: 0.001308, y: 0.001949 },
+                Coord { x: -0.001949, y: 0.000051 },
+                Coord { x: -0.001308, y: -0.001949 },
+            ]),
+            Vec::new(),
+        )]))
+        .unwrap();
+
+        let unrotated = BoundaryTransform::from_boundary(&boundary, false);
+        let rotated = BoundaryTransform::from_boundary(&boundary, true);
+
+        assert!(rotated.rotation_radians.abs() > 0.01);
+
+        let unrotated_bbox = bounds_for_boundary(&boundary, unrotated);
+        let rotated_bbox = bounds_for_boundary(&boundary, rotated);
+        let unrotated_area = (unrotated_bbox.2 - unrotated_bbox.0) * (unrotated_bbox.3 - unrotated_bbox.1);
+        let rotated_area = (rotated_bbox.2 - rotated_bbox.0) * (rotated_bbox.3 - rotated_bbox.1);
+
+        assert!(rotated_area < unrotated_area * 0.7);
+        assert!(
+            boundary_longest_side_meters(&boundary, rotated)
+                >= boundary_longest_side_meters(&boundary, unrotated)
+        );
+    }
+
+    fn bounds_for_boundary(boundary: &Boundary, transform: BoundaryTransform) -> (f64, f64, f64, f64) {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+
+        for polygon in &boundary.polygons().0 {
+            for coord in &polygon.exterior().0 {
+                let [x, y] = transformed_projected_point(coord.x, coord.y, transform);
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+
+        (min_x, min_y, max_x, max_y)
     }
 }

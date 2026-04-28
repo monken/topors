@@ -8,7 +8,9 @@ use topors::cli;
 use topors::cli::Args;
 use topors::error::{Result, ToporsError};
 use topors::geojson_input::Boundary;
-use topors::mesh::{build_terrain_mesh, local_projected_point};
+use topors::mesh::{
+    BoundaryTransform, boundary_longest_side_meters, build_terrain_mesh, local_projected_point,
+};
 use topors::raster::{build_terrain_grid, estimate_sampling_plan};
 use topors::stl::write_binary_stl;
 
@@ -33,11 +35,12 @@ fn run() -> Result<()> {
 
     println!("Output path: {}", config.output_path.display());
     println!(
-        "Mesh settings: resolution={}mm max-extent={}mm z-exaggeration={} base-thickness={}mm format={}",
+        "Mesh settings: resolution={}mm max-extent={}mm z-exaggeration={} base-thickness={}mm rotate={} format={}",
         config.resolution,
         config.max_extent,
         config.z_exaggeration,
         config.base_thickness,
+        config.rotate,
         if config.ascii_stl { "ascii" } else { "binary" }
     );
 
@@ -139,7 +142,8 @@ fn continue_after_inventory(
         return Err(ToporsError::AsciiStlNotSupported);
     }
 
-    let boundary_longest_side_meters = boundary_longest_side_meters(&boundary);
+    let boundary_transform = BoundaryTransform::from_boundary(&boundary, config.rotate);
+    let boundary_longest_side_meters = boundary_longest_side_meters(&boundary, boundary_transform);
     let target_step_meters = config.resolution * boundary_longest_side_meters / config.max_extent;
     let sampling_plan = estimate_sampling_plan(&boundary, &inventory.found, target_step_meters)?;
     println!(
@@ -177,6 +181,7 @@ fn continue_after_inventory(
     let triangles = build_terrain_mesh(
         &boundary,
         &terrain,
+        boundary_transform,
         mesh_scale.xy_scale,
         config.z_exaggeration,
         config.base_thickness,
@@ -250,27 +255,4 @@ fn terrain_sample_step_meters(terrain: &topors::raster::TerrainGrid) -> f64 {
     }
 
     steps.into_iter().fold(f64::INFINITY, f64::min)
-}
-
-fn boundary_longest_side_meters(boundary: &Boundary) -> f64 {
-    let origin_lon = (boundary.bbox.min().x + boundary.bbox.max().x) * 0.5;
-    let origin_lat = (boundary.bbox.min().y + boundary.bbox.max().y) * 0.5;
-    let mut min_x = f64::INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-
-    for polygon in &boundary.polygons().0 {
-        for ring in std::iter::once(polygon.exterior()).chain(polygon.interiors().iter()) {
-            for coord in &ring.0 {
-                let projected = local_projected_point(coord.x, coord.y, origin_lon, origin_lat);
-                min_x = min_x.min(projected[0]);
-                min_y = min_y.min(projected[1]);
-                max_x = max_x.max(projected[0]);
-                max_y = max_y.max(projected[1]);
-            }
-        }
-    }
-
-    (max_x - min_x).max(max_y - min_y)
 }

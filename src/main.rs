@@ -176,7 +176,7 @@ fn continue_after_inventory(
         mesh_scale.sample_step_meters * mesh_scale.xy_scale,
         mesh_scale.xy_scale,
         mesh_scale.xy_scale * config.z_exaggeration,
-        config.base_thickness * mesh_scale.xy_scale,
+        config.base_thickness,
     );
 
     let triangles = build_terrain_mesh(

@@ -92,9 +92,8 @@ pub fn build_terrain_mesh(
         ..transform
     };
     let z_scale = xy_scale * z_exaggeration;
-    let scaled_base_thickness = base_thickness * xy_scale;
     let min_z = grid.summary().min_elevation * z_scale;
-    let base_z = min_z - scaled_base_thickness;
+    let base_z = min_z - base_thickness;
 
     let mut cell_valid = vec![false; (rows - 1) * (cols - 1)];
     for row in 0..rows - 1 {
@@ -198,7 +197,7 @@ pub fn build_terrain_mesh(
     let components = connected_components(&cell_active, rows - 1, cols - 1);
     if components.len() > 1 {
         let bridge_half_width = estimate_bridge_half_width(grid, mesh_transform, xy_scale);
-        let bridge_top_z = base_z as f32 + (scaled_base_thickness * 0.05).max(0.5) as f32;
+        let bridge_top_z = base_z as f32 + (base_thickness * 0.05).max(0.5) as f32;
 
         for window in components.windows(2) {
             let start = cell_center(
@@ -1194,6 +1193,34 @@ mod tests {
             boundary_longest_side_meters(&boundary, rotated)
                 >= boundary_longest_side_meters(&boundary, unrotated)
         );
+    }
+
+    #[test]
+    fn keeps_base_thickness_as_absolute_input_value() {
+        let boundary = square_boundary(0.0, 0.0, 1.0, 1.0);
+        let grid = TerrainGrid {
+            longitudes: vec![0.0, 1.0],
+            latitudes: vec![1.0, 0.0],
+            elevations: vec![Some(10.0), Some(10.0), Some(10.0), Some(10.0)],
+            contributing_tile_count: 1,
+            min_elevation: 10.0,
+            max_elevation: 10.0,
+        };
+
+        let triangles = build_terrain_mesh(
+            &boundary,
+            &grid,
+            BoundaryTransform::from_boundary(&boundary, false),
+            0.25,
+            1.0,
+            2.0,
+        );
+        let min_z = triangles
+            .iter()
+            .flat_map(|triangle| triangle.vertices.iter().map(|vertex| vertex.0[2]))
+            .fold(f32::INFINITY, f32::min);
+
+        assert_eq!(min_z, 0.5);
     }
 
     #[test]
